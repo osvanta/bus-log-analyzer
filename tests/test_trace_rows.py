@@ -55,23 +55,39 @@ def _written(dialog) -> int:
 
 
 def _expected_rows(store, indices, previous):
-    """What each row shows, worked out here the plain way, cell by cell."""
+    """What each row shows, worked out here the plain way, cell by cell.
+
+    An error frame is named so, with no ID, length or direction where the
+    logger recorded none; a remote frame asks for data and carries none.
+    Neither opens."""
+    from core.raw_frame_store import FLAG_ERROR, FLAG_REMOTE
+
     delta, changed = window_differences(store, previous, indices)
+    flags = np.frombuffer(store.flags, dtype=np.uint8)
     rows = []
     for position, rec in enumerate(store.get_window(indices)):
+        error = bool(flags[indices[position]] & FLAG_ERROR)
+        remote = bool(flags[indices[position]] & FLAG_REMOTE) and not error
         data = rec.data[:rec.dlc]
         marks = ''.join('1' if c else '0' for c in changed[position, :len(data)])
-        rows.append((
-            [f'{rec.time_s:.6f}',
-             '' if np.isnan(delta[position]) else f'{delta[position] * 1000:.3f}',
-             channel_label(rec.channel_key),
-             f'{rec.arbitration_id:X}',
-             rec.frame_name or ('(decoded)' if rec.decoded else '(unmatched)'),
-             rec.direction,
-             str(rec.dlc),
-             ' '.join(f'{b:02X}' for b in data)],
-            marks if '1' in marks else None,
-            rec.decoded))
+        texts = [f'{rec.time_s:.6f}',
+                 '' if np.isnan(delta[position]) else f'{delta[position] * 1000:.3f}',
+                 channel_label(rec.channel_key),
+                 f'{rec.arbitration_id:X}',
+                 rec.frame_name or ('(decoded)' if rec.decoded else '(unmatched)'),
+                 rec.direction,
+                 str(rec.dlc),
+                 ' '.join(f'{b:02X}' for b in data)]
+        if error:
+            texts[3] = f'{rec.arbitration_id:X}' if rec.arbitration_id else ''
+            texts[4] = 'Error frame'
+            texts[5] = '' if rec.direction == 'Unknown' else rec.direction
+            texts[6] = str(rec.dlc) if rec.dlc else ''
+        if remote:
+            texts[7] = 'Remote request'
+            marks = ''
+        rows.append((texts, marks if '1' in marks else None,
+                     rec.decoded and not (error or remote)))
     return rows
 
 
@@ -150,6 +166,203 @@ def test_an_opened_frame_shows_its_signals_once(qapp, logs):  # noqa: F811
     finally:
         dialog.close()
         dialog.deleteLater()
+
+
+#: The formats that record error and remote frames.
+SPECIAL_FORMATS = ['asc', 'blf', 'mf4', 'trc']
+
+
+def _write_special_trc(path):
+    """The frames of the other formats' files, and after Battery at 1 s and
+    2 s an error frame and a remote frame asking for Battery's ID, as a PEAK
+    trace 2.1 records them."""
+    import datetime as dt
+    from tests.test_trace_query import frames
+
+    start = (dt.datetime(2024, 1, 15, 10) - dt.datetime(1899, 12, 30)).total_seconds() / 86400
+    lines = [';$FILEVERSION=2.1', f';$STARTTIME={start:.10f}', ';$COLUMNS=N,O,T,B,I,d,R,L,D',
+             ';', ';   made by the test suite', ';']
+    for t, channel, arb_id, ext, data in frames():
+        text = f'{arb_id:08X}' if ext else f'{arb_id:04X}'
+        lines.append(f'{len(lines):>8} {t * 1000:>13.3f} DT {channel} {text} Rx - 8 '
+                     + ' '.join(f'{b:02X}' for b in data))
+        if arb_id == 0x100 and t in (1.0, 2.0):
+            lines.append(f'{len(lines):>8} {(t + 0.0005) * 1000:>13.3f} ER 1         - Rx -  5'
+                         '    04 00 02 00 00')
+            lines.append(f'{len(lines):>8} {(t + 0.0007) * 1000:>13.3f} RR 1      0100 Rx -  2')
+    path.write_bytes(('\r\n'.join(lines) + '\r\n').encode('latin-1'))
+
+
+def _write_rtr_csv(path):
+    """The same frames as a CANedge CSV, with its RTR column: a CSV log
+    records remote frames, and no error frames."""
+    from tests.test_trace_query import frames
+
+    lines = ['TimestampEpoch;BusChannel;ID;IDE;DLC;DataLength;Dir;EDL;BRS;ESI;RTR;DataBytes']
+    for t, channel, arb_id, ext, data in frames():
+        lines.append(f'{1_700_000_000 + t:.6f};{channel};{arb_id:X};{int(ext)};8;8;0;0;0;0;0;'
+                     f'{data.hex()}')
+        if arb_id == 0x100 and t in (1.0, 2.0):
+            lines.append(f'{1_700_000_000 + t + 0.0007:.6f};1;100;0;2;2;0;0;0;0;1;')
+    path.write_text('\n'.join(lines) + '\n', encoding='ascii')
+
+
+@pytest.fixture(scope='module')
+def special_stores(tmp_path_factory):
+    """Each format's file with two error and two remote frames (a CSV, two
+    remote frames only), loaded."""
+    import can
+    from core.channel_config import ChannelConfig
+    from core.converter import ConvertJob, convert
+    from gui.load_worker import LoadWorker
+    from tests.test_trace_query import DBC, _write_asc_blf
+
+    folder = tmp_path_factory.mktemp('trace_special')
+    dbc = folder / 'trace.dbc'
+    dbc.write_text(DBC, encoding='ascii')
+    paths = {fmt: folder / f'log.{fmt}' for fmt in SPECIAL_FORMATS + ['csv']}
+    _write_asc_blf(paths['asc'], can.ASCWriter, True)
+    _write_asc_blf(paths['blf'], can.BLFWriter, True)
+    convert(ConvertJob([paths['asc']], paths['mf4']))
+    _write_special_trc(paths['trc'])
+    _write_rtr_csv(paths['csv'])
+    stores = {}
+    for fmt, path in paths.items():
+        worker = LoadWorker(str(path), ChannelConfig.from_single_dbc(str(dbc)))
+        loaded, failures = [], []
+        worker.finished.connect(loaded.append)
+        worker.failed.connect(failures.append)
+        worker.run()
+        assert not failures, failures
+        stores[fmt] = loaded[0].raw_frame_store
+    yield stores
+    for store in stores.values():
+        store.close()
+
+
+@pytest.mark.parametrize('fmt', SPECIAL_FORMATS)
+def test_error_and_remote_frames_read_as_what_they_are(qapp, special_stores, fmt):
+    # An error frame read "(unmatched)", ID 0, direction Unknown, length 0;
+    # a remote frame showed zero bytes it never carried.
+    from core.raw_frame_store import FLAG_ERROR, FLAG_REMOTE
+    from gui.raw_frame_dialog import (_CHANGED_ROLE, _DATA, _DIR, _DLC, _ID, _NAME,
+                                      _OPENS, RawFrameDialog)
+
+    store = special_stores[fmt]
+    flags = np.frombuffer(store.flags, dtype=np.uint8)
+    dialog = RawFrameDialog(store)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        tree = dialog.tree
+        errors, remote = [], []
+        for row in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(row)
+            kind = flags[item.data(0, Qt.ItemDataRole.UserRole)]
+            if kind & FLAG_ERROR:
+                errors.append(item)
+            elif kind & FLAG_REMOTE:
+                remote.append(item)
+        assert len(errors) == len(remote) == 2
+        for item in errors:
+            assert item.text(_NAME) == 'Error frame'
+            assert item.text(_ID) == '' and item.text(_DLC) == ''
+            assert item.text(_DIR) in ('', 'Rx', 'Tx')
+            assert item.childIndicatorPolicy() != _OPENS
+        for item in remote:
+            assert item.text(_ID) == '100'
+            assert item.text(_DATA) == 'Remote request'
+            assert item.data(_DATA, _CHANGED_ROLE) is None
+            assert item.childIndicatorPolicy() != _OPENS
+        # The words fit their column as Qt fits them.
+        assert _widths(dialog) == _qt_widths(dialog)
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_a_csv_remote_frame_reads_as_a_request(qapp, special_stores):
+    from core.raw_frame_store import FLAG_REMOTE
+    from gui.raw_frame_dialog import _DATA, _ID, _OPENS, RawFrameDialog
+
+    store = special_stores['csv']
+    flags = np.frombuffer(store.flags, dtype=np.uint8)
+    dialog = RawFrameDialog(store)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        tree = dialog.tree
+        remote = [tree.topLevelItem(row) for row in range(tree.topLevelItemCount())
+                  if flags[tree.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole)] & FLAG_REMOTE]
+        assert len(remote) == 2
+        for item in remote:
+            # (Its DLC is the length of the bytes the CSV reader read: 0.)
+            assert (item.text(_ID), item.text(_DATA)) == ('100', 'Remote request')
+            assert item.childIndicatorPolicy() != _OPENS
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_a_remote_request_wider_than_any_data_fits_its_column(qapp, tmp_path):
+    from core.raw_frame_store import FLAG_REMOTE
+    from gui.raw_frame_dialog import _CHANGED_ROLE, _DATA, RawFrameDialog
+
+    count = 50
+    flags = [FLAG_REMOTE if n in (20, 30) else 0 for n in range(count)]
+    # Whatever bytes a reader leaves under a remote frame, none is "changed".
+    rows = [[n] + [0] * 7 for n in range(count)]
+    store = _store(np.arange(count) * 0.01, [1] * count, [0x100] * count, flags=flags,
+                   rows=rows, lengths=[1] * count)
+    dialog = RawFrameDialog(store, settings_path=tmp_path / 'settings.json')
+    try:
+        dialog.resize(900, 500)
+        dialog.show()
+        qapp.processEvents()
+        assert _widths(dialog) == _qt_widths(dialog)
+        for row in (20, 30):
+            assert dialog.tree.topLevelItem(row).data(_DATA, _CHANGED_ROLE) is None
+        assert dialog.tree.topLevelItem(31).data(_DATA, _CHANGED_ROLE) == '1'
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        store.close()
+
+
+def test_an_opened_frame_shows_its_values_rounded(qapp, tmp_path):
+    # 0.4 x 151 is 60.400000000000006 in floating point, and was shown so.
+    from core.dbc_decoder import DBCDecoder
+    from core.raw_frame_store import FLAG_DECODED
+    from gui.raw_frame_dialog import _DATA, _NAME, _SIGNAL_ROLE, RawFrameDialog
+
+    dbc = tmp_path / 'pedals.dbc'
+    dbc.write_text('VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+                   'BO_ 256 Pedals: 8 ECU\n'
+                   ' SG_ Accel : 0|8@1+ (0.4,0) [0|100] "%" Vector__XXX\n'
+                   ' SG_ Brake : 8|16@1+ (0.01,0) [0|655.35] "bar" Vector__XXX\n'
+                   ' SG_ Temp : 24|8@1+ (0.1,-40) [-40|-14.5] "degC" Vector__XXX\n'
+                   ' SG_ Gear : 32|8@1+ (1,0) [0|7] "" Vector__XXX\n'
+                   ' SG_ Big : 40|24@1+ (1000,0) [0|1E10] "" Vector__XXX\n\n'
+                   'VAL_ 256 Gear 0 "Neutral" 3 "3rd" ;\n', encoding='ascii')
+    payload = [151, *(4005).to_bytes(2, 'little'), 133, 3, *(9_999_999).to_bytes(3, 'little')]
+    store = _store([0.0], [1], [0x100], flags=[FLAG_DECODED], rows=[payload])
+    store.decoder = DBCDecoder(str(dbc))
+    dialog = RawFrameDialog(store, settings_path=tmp_path / 'settings.json')
+    try:
+        dialog.show()
+        item = dialog.tree.topLevelItem(0)
+        item.setExpanded(True)
+        shown = {item.child(n).text(_NAME): item.child(n).text(_DATA)
+                 for n in range(item.childCount())}
+        assert shown == {'Accel': '60.4 %', 'Brake': '40.05 bar', 'Temp': '-26.7 degC',
+                         'Gear': '3rd', 'Big': '9999999000'}
+        accel = next(item.child(n) for n in range(item.childCount())
+                     if item.child(n).text(_NAME) == 'Accel')
+        assert accel.data(_NAME, _SIGNAL_ROLE)[3] == '60.4'      # Colour when… offers this
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        store.close()
 
 
 def test_every_row_is_one_height(qapp, logs):  # noqa: F811
