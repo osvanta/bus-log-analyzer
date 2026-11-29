@@ -885,17 +885,64 @@ _HEX_TIP = ('Cursor 1 value as the raw value on the bus, in hexadecimal: '
 #: The columns the table header's menu shows and hides: name → (columns,
 #: shown by default). Cursor columns also need their cursors on (Hex
 #: Cursor 1's), and Axis multi-axis mode; ☑ and Signal are always shown.
+#: By default only the cursor values, their difference and the unit.
 OPTIONAL_COLUMNS = {
     'Cursor 1': ((2,), True),
     HEX_COLUMN: ((_HEX_COL,), False),
     'Cursor 2': ((3,), True),
     DELTA_COLUMN: ((_DELTA_COL,), True),
     'Unit': ((4,), True),
-    'Axis': ((5, 6), True),
+    'Axis': ((5, 6), False),
     **{name: ((_STAT_FIRST + i,), False) for i, name in enumerate(STAT_COLUMNS)},
 }
+#: Saved column choices carry this number under COLUMN_CHOICES_VERSION_KEY.
+#: Choices saved without it were made when every column could start on, so
+#: they are dropped once and the defaults above shown instead.
+COLUMN_CHOICES_VERSION = 2
+COLUMN_CHOICES_VERSION_KEY = 'defaults_version'
 #: Statistics wait for the view or a cursor to stop moving this long.
 _STATS_DEBOUNCE_MS = 120
+
+
+class _TickMenu(QMenu):
+    """A menu that a tick does not close. An action whose ``keep_open``
+    property is true runs on a click, Enter or Space and the menu stays
+    open; any other action closes it as usual, and so do Esc and a click
+    outside it.
+
+    A click counts only when it was pressed on the same action: the release
+    of the right-click that opened the menu is not one.
+    """
+
+    _pressed_on: QAction | None = None
+
+    @staticmethod
+    def _keeps_open(action: QAction | None) -> bool:
+        return (action is not None and action.isEnabled()
+                and bool(action.property('keep_open')))
+
+    def mousePressEvent(self, event) -> None:
+        self._pressed_on = self.actionAt(event.position().toPoint())
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        action = self.actionAt(event.position().toPoint())
+        pressed, self._pressed_on = self._pressed_on, None
+        if self._keeps_open(action):
+            if action is pressed:
+                action.trigger()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        action = self.activeAction()
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+                and self._keeps_open(action)):
+            action.trigger()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def _value_range(values) -> tuple[float, float] | None:
@@ -4205,8 +4252,23 @@ class PlotPanel(QWidget):
         menu.exec(self.table.horizontalHeader().mapToGlobal(position))
 
     def _table_header_menu(self) -> QMenu:
-        menu = self._make_menu()
+        """The columns, each a tick, then All, None and Defaults. A tick does
+        not close the menu, so several columns change with one right-click."""
+        menu = _TickMenu(self)
+        menu.setStyleSheet(self._MENU_STYLE)
         menu.setToolTipsVisible(True)
+        ticks: dict[str, QAction] = {}
+
+        def show_ticks() -> None:
+            for name, act in ticks.items():
+                act.blockSignals(True)
+                act.setChecked(self._column_choices[name])
+                act.blockSignals(False)
+
+        def choose(choices: dict) -> None:
+            self.set_column_choices(choices)
+            show_ticks()
+
         needs = {'Cursor 1': 'Shown while Cursor 1 is on.',
                  HEX_COLUMN: _HEX_TIP + ' Shown while Cursor 1 is on.',
                  'Cursor 2': 'Shown while Cursor 2 is on.',
@@ -4228,7 +4290,22 @@ class PlotPanel(QWidget):
             elif name in STAT_COLUMNS:
                 act.setToolTip('Sample-based, between the cursors when both are on, '
                                'else in the visible range.')
+            act.setProperty('keep_open', True)
             act.toggled.connect(lambda shown, n=name: self.set_column_shown(n, shown))
+            menu.addAction(act)
+            ticks[name] = act
+        menu.addSeparator()
+        for text, tip, choices in (
+                ('All', 'Show every column.',
+                 {name: True for name in OPTIONAL_COLUMNS}),
+                ('None', 'Hide every column but the signal names.',
+                 {name: False for name in OPTIONAL_COLUMNS}),
+                ('Defaults', 'Cursor 1, Cursor 2, Δ C2−C1 and Unit only.',
+                 {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()})):
+            act = QAction(text, menu)
+            act.setToolTip(tip)
+            act.setProperty('keep_open', True)
+            act.triggered.connect(lambda _checked=False, c=choices: choose(c))
             menu.addAction(act)
         return menu
 

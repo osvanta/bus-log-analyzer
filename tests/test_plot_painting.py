@@ -768,6 +768,8 @@ def test_a_trace_step_does_not_change_the_room_the_trace_needs(qapp, tmp_path):
     # Its least width was that of the status line's text, a few pixels more
     # or less with every other frame number: each step of the Trace moved
     # the panels beside it in a full window, and every plot was drawn again.
+    # The line may now get narrower than its text (issue 51); the room it
+    # asks for, and the Trace's least width, still stay the same.
     from gui.raw_frame_dialog import RawFrameDialog
     from tests.test_trace_differences import _store
 
@@ -783,10 +785,11 @@ def test_a_trace_step_does_not_change_the_room_the_trace_needs(qapp, tmp_path):
             dialog._set_window(start)
             qapp.processEvents()
             texts.add(dialog.status_label.text())
-            needs.add((dialog.status_label.minimumWidth(), dialog.minimumSizeHint().width()))
-            # The whole text has room.
-            assert (dialog.status_label.fontMetrics().horizontalAdvance(
-                dialog.status_label.text()) <= dialog.status_label.minimumWidth())
+            label = dialog.status_label
+            needs.add((label.room(), label.sizeHint().width(), label.minimumSizeHint().width(),
+                       dialog.sizeHint().width(), dialog.minimumSizeHint().width()))
+            # The whole text has room, once given what it asks for.
+            assert label.fontMetrics().horizontalAdvance(label.text()) <= label.room()
         assert len(texts) == 6 and len(needs) == 1, needs
     finally:
         dialog.close()

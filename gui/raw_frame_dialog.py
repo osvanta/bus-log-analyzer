@@ -18,7 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractSlider, QApplication, QButtonGroup, QCheckBox, QDialog,
-    QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
+    QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy,
     QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -29,6 +29,7 @@ from core.raw_frame_store import FLAG_DECODED, FrameSearch, RawFrameStore
 from core.trace_differences import previous_frames, window_differences
 from core.trace_query import ColourRule, Colouring, TraceCatalog, TraceFilter
 from gui.panel_area import HeaderBand
+from gui.trace_header import ElidedLabel, FunnelButton
 from gui.user_settings import read_setting, write_setting
 
 _WINDOW = 5_000
@@ -36,6 +37,28 @@ _STEP   = 1_000
 _COL    = 8
 # Typing in Search waits this long after the last key before searching.
 _SEARCH_PAUSE_MS = 250
+#: The header row: the room between two of its widgets, the fixed space
+#: before Filter (or »), and the width, in characters, its search box keeps
+#: before the last fold squeezes it (RawFrameDialog._fold_header).
+_HEADER_SPACING = 6
+_HEADER_GAP = 8
+_SEARCH_CHARS = 14
+_LAST_FOLD = 4
+#: What makes the header row fold again: its size, its font or style, and
+#: the panel's name shown in it or taken out.
+_REFOLD_EVENTS = (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide,
+                  QEvent.Type.FontChange, QEvent.Type.StyleChange)
+
+
+def _least_width(widget: QWidget) -> int:
+    """The least width a layout gives *widget*, as Qt works it out: its
+    set minimum, else its minimum size hint if its policy lets it shrink,
+    else its size hint."""
+    if widget.minimumWidth() > 0:
+        return widget.minimumWidth()
+    if widget.sizePolicy().horizontalPolicy().value & QSizePolicy.PolicyFlag.ShrinkFlag.value:
+        return widget.minimumSizeHint().width()
+    return max(widget.sizeHint().width(), widget.minimumSizeHint().width())
 # Cursor 1 dragged on the plot: the Trace follows once it rests this long.
 _FOLLOW_PAUSE_MS = 60
 # The time bar dragged: the Trace follows once it rests this long.
@@ -685,8 +708,8 @@ class RawFrameDialog(QDialog):
         self.next_button = QToolButton()
         self.next_button.setText('▼')
         self.next_button.setToolTip('Next hit (F3)')
-        self.only_hits_button = QToolButton()
-        self.only_hits_button.setText('⛉')
+        # A funnel, drawn in the button's text colour (gui.trace_header).
+        self.only_hits_button = FunnelButton()
         self.only_hits_button.setCheckable(True)
         self.only_hits_button.setToolTip('Show only the frames the search finds')
         self.filter_button = QPushButton('Filter ▾')
@@ -698,6 +721,20 @@ class RawFrameDialog(QDialog):
         self.follow_button.setToolTip(
             'On: picking a frame moves plot Cursor 1 to it, and moving Cursor 1 '
             'brings its frame into view.')
+        # Where the row is short of room (_fold_header): Follow Cursor 1 as ⇄
+        # alone, then » for what no longer fits.
+        self.follow_short_button = QToolButton()
+        self.follow_short_button.setText('⇄')
+        self.follow_short_button.setCheckable(True)
+        self.follow_short_button.setChecked(self.follow_button.isChecked())
+        self.follow_short_button.setToolTip(
+            'Follow Cursor 1. ' + self.follow_button.toolTip())
+        self.follow_short_button.hide()
+        self.more_button = QToolButton()
+        self.more_button.setText('»')
+        self.more_button.setToolTip('The buttons there is no room for')
+        self.more_button.hide()
+        self._more_menu: QMenu | None = None
 
         # The panel's name, while its title is folded away (gui.panel_area).
         self.name_label = QLabel('CAN Trace')
@@ -707,21 +744,30 @@ class RawFrameDialog(QDialog):
         self.header = HeaderBand()
         top_row = QHBoxLayout(self.header)
         top_row.setContentsMargins(6, 2, 6, 2)
+        # A spacing of its own, the same between any two buttons, so that
+        # the room each fold needs can be added up (_row_needs).
+        top_row.setSpacing(_HEADER_SPACING)
         top_row.addWidget(self.name_label)
         top_row.addWidget(self.search_edit, 1)
         top_row.addWidget(self.hit_label)
         top_row.addWidget(self.prev_button)
         top_row.addWidget(self.next_button)
         top_row.addWidget(self.only_hits_button)
-        top_row.addSpacing(8)
+        top_row.addSpacing(_HEADER_GAP)
         top_row.addWidget(self.filter_button)
         top_row.addWidget(self.follow_button)
+        top_row.addWidget(self.follow_short_button)
+        top_row.addWidget(self.more_button)
+        self._header_row = top_row
+        self._fold = 0
+        self._folding = False
 
         # ── Status ────────────────────────────────────────────────────────
-        self.status_label = QLabel()
+        # Both may get narrower than their text, cut with "…" (issue 51).
+        self.status_label = ElidedLabel()
         self.status_label.setStyleSheet('color: #8B949E; font-size: 11px;')
         self._status_room: tuple[int, int] | None = None
-        self.cursor_label = QLabel()
+        self.cursor_label = ElidedLabel()
         self.cursor_label.setStyleSheet('color: #8B949E; font-size: 11px;')
         status_row = QHBoxLayout()
         status_row.addWidget(self.status_label, 1)
@@ -817,6 +863,12 @@ class RawFrameDialog(QDialog):
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.currentItemChanged.connect(self._on_current_changed)
         self.follow_button.toggled.connect(self._on_follow_toggled)
+        self.follow_button.toggled.connect(self.follow_short_button.setChecked)
+        self.follow_short_button.toggled.connect(self.follow_button.setChecked)
+        self.more_button.clicked.connect(self._show_more_menu)
+        # The header row folds to the room it has.
+        self.header.installEventFilter(self)
+        self.name_label.installEventFilter(self)
         # Small steps past the frames loaded slide the window on.
         self.tree.installEventFilter(self)
         self.tree.viewport().installEventFilter(self)
@@ -827,6 +879,7 @@ class RawFrameDialog(QDialog):
         if self._previous.progress == 0 and self._previous.count <= _small_file():
             self._previous.build()
         self._refresh()
+        self._fold_header()
         if not self._previous.ready:
             self._index_timer.start()
 
@@ -1161,7 +1214,9 @@ class RawFrameDialog(QDialog):
             self._filter_popup.close()
             self._filter_popup.deleteLater()
         popup = self._filter_popup = FilterPopup(self)
-        popup.move(self.filter_button.mapToGlobal(QPoint(0, self.filter_button.height())))
+        # Under Filter, or under » while Filter is folded into it.
+        under = self.filter_button if not self.filter_button.isHidden() else self.more_button
+        popup.move(under.mapToGlobal(QPoint(0, under.height())))
         popup.show()
         return popup
 
@@ -1171,6 +1226,119 @@ class RawFrameDialog(QDialog):
         font = self.filter_button.font()
         font.setBold(bool(count))
         self.filter_button.setFont(font)
+        self._fold_header()             # its text may need more room
+
+    # ── The header row, folded to its room ───────────────────────────────
+
+    def header_fold(self) -> int:
+        """How far the header row is folded: 0 shows every button,
+        _LAST_FOLD the fewest (_fold_header)."""
+        return self._fold
+
+    def _fold_widgets(self, fold: int) -> list[QWidget]:
+        """The header row's widgets shown at *fold*, left to right."""
+        shown = [self.search_edit]
+        if fold <= 2:
+            shown.append(self.hit_label)
+        if fold <= 3:
+            shown += [self.prev_button, self.next_button]
+        shown.append(self.only_hits_button)
+        if fold == 0:
+            shown += [self.filter_button, self.follow_button]
+        elif fold == 1:
+            shown += [self.filter_button, self.follow_short_button]
+        else:
+            shown.append(self.more_button)
+        return shown
+
+    def _row_needs(self, fold: int, search: int) -> int:
+        """The width the header row needs at *fold*, its search box *search*
+        wide, added up as its layout does: margins, each widget's least
+        width, one spacing between two widgets and the fixed space."""
+        widgets = self._fold_widgets(fold)
+        if not self.name_label.isHidden():
+            widgets.insert(0, self.name_label)
+        margins = self._header_row.contentsMargins()
+        need = margins.left() + margins.right() + _HEADER_GAP
+        need += _HEADER_SPACING * (len(widgets) - 1)
+        for widget in widgets:
+            need += search if widget is self.search_edit else _least_width(widget)
+        return need
+
+    def search_room(self) -> tuple[int, int]:
+        """The search box's least width, and the useful width it keeps until
+        the header row's last fold."""
+        least = self.search_edit.minimumSizeHint().width()
+        useful = self.search_edit.fontMetrics().horizontalAdvance('x') * _SEARCH_CHARS
+        return least, max(least, useful)
+
+    def _fold_header(self) -> None:
+        """Fold the header row to the room it has (issue 51). Short of room,
+        Follow Cursor 1 first shows ⇄ alone; then Filter and Follow go under
+        », then the hit count, then ▲ and ▼, each listed in »'s menu. The
+        search box keeps a useful width until the last fold. The header asks
+        for no more than the last fold needs, so the Trace as a panel can be
+        made as narrow as that."""
+        if self._folding:
+            return
+        self._folding = True
+        try:
+            least, useful = self.search_room()
+            narrowest = self._row_needs(_LAST_FOLD, least)
+            if self.header.minimumWidth() != narrowest:
+                self.header.setMinimumWidth(narrowest)
+            width = self.header.width()
+            fold = next((fold for fold in range(_LAST_FOLD)
+                         if self._row_needs(fold, useful) <= width), _LAST_FOLD)
+            self._fold = fold
+            # The layout shares a shortfall among the row's widgets, the
+            # search box with them: it is told what it keeps.
+            keep = useful if fold < _LAST_FOLD else 0
+            if self.search_edit.minimumWidth() != keep:
+                self.search_edit.setMinimumWidth(keep)
+            shown = set(self._fold_widgets(fold))
+            for widget in (self.hit_label, self.prev_button, self.next_button,
+                           self.filter_button, self.follow_button,
+                           self.follow_short_button, self.more_button):
+                if widget.isHidden() == (widget in shown):
+                    widget.setVisible(widget in shown)
+        finally:
+            self._folding = False
+
+    def more_menu(self) -> QMenu:
+        """What » lists: the header's buttons folded away, the same as theirs."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        fold = self._fold
+        if fold >= 3 and self.hit_label.text():
+            menu.addAction(self.hit_label.text()).setEnabled(False)
+        if fold >= 4:
+            for button, text in ((self.prev_button, 'Previous hit'),
+                                 (self.next_button, 'Next hit')):
+                act = menu.addAction(f'{button.text()} {text}')
+                act.setToolTip(button.toolTip())
+                act.triggered.connect(button.click)
+        if fold >= 2:
+            if menu.actions():
+                menu.addSeparator()
+            act = menu.addAction(self.filter_button.text().replace(' ▾', '…'))
+            act.setToolTip(self.filter_button.toolTip())
+            font = act.font()
+            font.setBold(self.filter_button.font().bold())
+            act.setFont(font)
+            act.triggered.connect(self.show_filter)
+            act = menu.addAction(self.follow_button.text())
+            act.setCheckable(True)
+            act.setChecked(self.follow_button.isChecked())
+            act.setToolTip(self.follow_button.toolTip())
+            act.toggled.connect(self.follow_button.setChecked)
+        return menu
+
+    def _show_more_menu(self) -> None:
+        if self._more_menu is not None:
+            self._more_menu.deleteLater()
+        menu = self._more_menu = self.more_menu()
+        menu.popup(self.more_button.mapToGlobal(QPoint(0, self.more_button.height())))
 
     # ── Colours ───────────────────────────────────────────────────────────
 
@@ -1297,6 +1465,10 @@ class RawFrameDialog(QDialog):
             self.slide(-1)
 
     def eventFilter(self, watched, event) -> bool:
+        if watched is self.header or watched is self.name_label:
+            if event.type() in _REFOLD_EVENTS:
+                self._fold_header()
+            return super().eventFilter(watched, event)
         if watched is self.tree.viewport() and event.type() == QEvent.Type.Wheel:
             bar = self.tree.verticalScrollBar()
             delta = event.angleDelta().y()
@@ -1590,14 +1762,17 @@ class RawFrameDialog(QDialog):
             header.resizeSection(col, self._fitted[col])
 
     def _keep_status_width(self, n: int) -> None:
-        """Give the status line the room its longest text needs, whichever
-        frames are shown.
+        """Have the status line ask for the room its longest text needs,
+        whichever frames are shown, and the cursor time for the room of the
+        longest time in the file.
 
         Its room was that of the text it showed, a few pixels more or less
-        with every other frame number and time. The Trace as a panel is no
-        narrower than this line, so in a window with no room to spare each
-        step of the Trace moved the panels beside it, and every plot was
-        resized and drawn again with each move of Cursor 1.
+        with every other frame number and time, and each step of the Trace
+        moved the panels beside it, every plot resized and drawn again with
+        each move of Cursor 1. That room was then its minimum, which held
+        the Trace at 450 px and more (issue 51); now the two lines may get
+        narrower than their text, cut with "…", and only ask for that room
+        (gui.trace_header.ElidedLabel), which no step changes.
         """
         total = len(self._raw_store)
         if self._status_room == (n, total):
@@ -1614,7 +1789,14 @@ class RawFrameDialog(QDialog):
                    f'({longest_time} → {longest_time})  '
                    f'| Total in file: {total:,}').translate(
                        str.maketrans('0123456789', widest_digit * 10))
-        label.setMinimumWidth(metrics.horizontalAdvance(longest) + 2 * label.margin() + 2)
+        digits = str.maketrans('0123456789', widest_digit * 10)
+        label.set_room(metrics.horizontalAdvance(longest) + 2 * label.margin() + 2)
+        if total:
+            cursor = self.cursor_label
+            longest_cursor = max(f'{float(times[0]):.6f}', f'{float(times[total - 1]):.6f}',
+                                 key=len)
+            cursor.set_room(cursor.fontMetrics().horizontalAdvance(
+                f'Cursor 1: {longest_cursor} s'.translate(digits)) + 2 * cursor.margin() + 2)
 
     def _show_status(self, t_win_s=None, t_win_e=None, *, keep_times: bool = False) -> None:
         if not keep_times:

@@ -5,8 +5,9 @@
 # Copyright (c) 2025-2026 Dinakaran Ganesan
 
 """
-The signal table's columns, chosen one by one from its header's right-click
-menu, and the Δ column: each signal's Cursor 2 value minus its Cursor 1 value.
+The signal table's columns, chosen from its header's right-click menu, whose
+ticks leave it open, and the Δ column: each signal's Cursor 2 value minus its
+Cursor 1 value.
 
 Requires a Qt platform plugin; skipped (not failed) if none is available.
 """
@@ -107,11 +108,16 @@ def test_turning_delta_back_on_fills_it(shown):
 def test_the_menu_lists_every_optional_column_in_order(panel):
     from gui.plot_widget import OPTIONAL_COLUMNS
     names = [a.text() for a in panel._table_header_menu().actions() if not a.isSeparator()]
-    assert names == list(OPTIONAL_COLUMNS) == [
+    assert names == [*OPTIONAL_COLUMNS, 'All', 'None', 'Defaults']
+    assert list(OPTIONAL_COLUMNS) == [
         'Cursor 1', 'Hex', 'Cursor 2', 'Δ C2−C1', 'Unit', 'Axis',
         'Min', 'Max', 'Mean', 'Std dev', 'RMS', 'Samples']
+
+
+def test_by_default_only_the_cursors_their_difference_and_the_unit(panel):
     checked = {a.text() for a in panel._table_header_menu().actions() if a.isChecked()}
-    assert checked == {'Cursor 1', 'Cursor 2', 'Δ C2−C1', 'Unit', 'Axis'}
+    assert checked == {'Cursor 1', 'Cursor 2', 'Δ C2−C1', 'Unit'}
+    assert {name for name, shown in panel.column_choices().items() if shown} == checked
 
 
 def test_unit_can_be_hidden_and_shown(panel):
@@ -139,8 +145,10 @@ def test_a_cursor_column_turned_off_stays_off_with_its_cursor_on(panel):
 def test_axis_columns_follow_multi_axis_and_the_choice(panel):
     assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)
     panel.set_multi_axis(True)
-    assert not panel.table.isColumnHidden(5) and not panel.table.isColumnHidden(6)
+    assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)   # off by default
     _action(panel, 'Axis').trigger()
+    assert not panel.table.isColumnHidden(5) and not panel.table.isColumnHidden(6)
+    panel.set_multi_axis(False)
     assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)
 
 
@@ -148,6 +156,27 @@ def test_unknown_names_are_ignored(panel):
     before = panel.column_choices()
     panel.set_column_choices({'Signal': False, 'Nonsense': True})
     assert panel.column_choices() == before and not panel.table.isColumnHidden(1)
+
+
+@pytest.fixture()
+def window_in(qapp, monkeypatch, tmp_path):
+    """Opens main windows whose settings are in tmp_path; closes them after."""
+    from PySide6.QtWidgets import QMessageBox
+    from gui.main_window import MainWindow
+
+    for name in ('warning', 'critical', 'information'):
+        monkeypatch.setattr(QMessageBox, name, Mock(return_value=QMessageBox.StandardButton.Ok))
+    monkeypatch.setattr(MainWindow, '_settings_folder', staticmethod(lambda: tmp_path))
+    opened = []
+
+    def window():
+        opened.append(MainWindow('Osvanta Bus Log Analyzer', '00.00.99'))
+        return opened[-1]
+
+    yield window
+    for w in opened:
+        w.close()
+    qapp.processEvents()
 
 
 def test_the_choice_is_remembered(qapp, monkeypatch, tmp_path):
@@ -173,3 +202,128 @@ def test_the_choice_is_remembered(qapp, monkeypatch, tmp_path):
 def test_std_dev_says_how_it_is_computed(panel):
     tip = _action(panel, 'Std dev').toolTip()
     assert 'Standard deviation' in tip and 'divided by their number' in tip
+
+
+def test_choices_saved_before_the_new_defaults_are_dropped_once(window_in, tmp_path):
+    """Saved when every column could start on, and with no version, as the
+    owner's were (all but Samples on): dropped, so the table starts from the
+    defaults; a choice made since is saved with the version and kept."""
+    import json
+    from gui.plot_widget import (
+        COLUMN_CHOICES_VERSION, COLUMN_CHOICES_VERSION_KEY, OPTIONAL_COLUMNS,
+    )
+    settings = tmp_path / 'osvanta_user_settings.json'
+    settings.write_text(json.dumps({'signal_table_columns': {
+        name: name != 'Samples' for name in OPTIONAL_COLUMNS}}), encoding='utf-8')
+    defaults = {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()}
+    first = window_in()
+    assert first.plot_panel.column_choices() == defaults
+    first.plot_panel.set_column_choices({'Min': True})
+    saved = json.loads(settings.read_text(encoding='utf-8'))['signal_table_columns']
+    assert saved[COLUMN_CHOICES_VERSION_KEY] == COLUMN_CHOICES_VERSION and saved['Min']
+    second = window_in()
+    assert second.plot_panel.column_choices() == {**defaults, 'Min': True}
+
+
+# ── One right-click, several columns ─────────────────────────────────────
+
+
+@pytest.fixture()
+def open_menu(panel, qapp):
+    """The header's menu, open on screen as a right-click leaves it."""
+    from PySide6.QtCore import QPoint
+    menu = panel._table_header_menu()
+    menu.popup(QPoint(200, 200))
+    qapp.processEvents()
+    yield menu
+    menu.close()
+    qapp.processEvents()
+
+
+def _menu_action(menu, name):
+    return next(a for a in menu.actions() if a.text() == name)
+
+
+def _click(menu, name):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    QTest.mouseClick(menu, Qt.MouseButton.LeftButton,
+                     pos=menu.actionGeometry(_menu_action(menu, name)).center())
+
+
+def test_a_tick_leaves_the_menu_open(panel, open_menu):
+    from gui.plot_widget import _STAT_FIRST
+    assert open_menu.isVisible()
+    _click(open_menu, 'Min')
+    _click(open_menu, 'Max')
+    _click(open_menu, 'Unit')
+    assert open_menu.isVisible()
+    assert not panel.table.isColumnHidden(_STAT_FIRST)
+    assert not panel.table.isColumnHidden(_STAT_FIRST + 1)
+    assert panel.table.isColumnHidden(4)
+    assert _menu_action(open_menu, 'Min').isChecked()
+    assert not _menu_action(open_menu, 'Unit').isChecked()
+
+
+def test_space_and_enter_tick_without_closing(panel, open_menu):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    open_menu.setActiveAction(_menu_action(open_menu, 'RMS'))
+    QTest.keyClick(open_menu, Qt.Key.Key_Space)
+    open_menu.setActiveAction(_menu_action(open_menu, 'Unit'))
+    QTest.keyClick(open_menu, Qt.Key.Key_Return)
+    assert open_menu.isVisible()
+    choices = panel.column_choices()
+    assert choices['RMS'] and not choices['Unit']
+
+
+def test_esc_closes_it(open_menu, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    QTest.keyClick(open_menu, Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert not open_menu.isVisible()
+
+
+def test_the_release_that_opened_the_menu_ticks_nothing(panel, open_menu):
+    """On Windows the menu opens as the right button comes up; a release that
+    was not pressed on the menu is not a click."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    before = panel.column_choices()
+    QTest.mouseRelease(open_menu, Qt.MouseButton.RightButton,
+                       pos=open_menu.actionGeometry(_menu_action(open_menu, 'Min')).center())
+    assert panel.column_choices() == before and open_menu.isVisible()
+
+
+def test_all_none_and_defaults_tick_every_column_at_once(panel, open_menu):
+    from gui.plot_widget import OPTIONAL_COLUMNS
+    defaults = {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()}
+
+    def ticks():
+        return {name: _menu_action(open_menu, name).isChecked() for name in OPTIONAL_COLUMNS}
+
+    _click(open_menu, 'All')
+    assert all(panel.column_choices().values()) and all(ticks().values())
+    _click(open_menu, 'None')
+    assert not any(panel.column_choices().values()) and not any(ticks().values())
+    assert not panel.table.isColumnHidden(1)                         # the names stay
+    _click(open_menu, 'Defaults')
+    assert panel.column_choices() == defaults == ticks()
+    assert open_menu.isVisible()
+
+
+def test_an_action_that_is_not_a_tick_still_closes_it(panel, qapp):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QAction
+    from PySide6.QtTest import QTest
+    menu = panel._table_header_menu()
+    ran = []
+    plain = QAction('Rename', menu)
+    plain.triggered.connect(lambda: ran.append(True))
+    menu.insertAction(menu.actions()[0], plain)
+    menu.popup(QPoint(200, 200))
+    qapp.processEvents()
+    QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(plain).center())
+    qapp.processEvents()
+    assert ran and not menu.isVisible()

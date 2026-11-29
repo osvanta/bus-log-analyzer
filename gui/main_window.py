@@ -96,7 +96,9 @@ from gui.plot_tabs import (
 )
 from gui.plot_tag import PlotTag, load_plot_tag, save_plot_tag
 from gui.panel_area import GUTTER, gutter_splitter, layout_keys
-from gui.plot_widget import PlotPanel
+from gui.plot_widget import (
+    COLUMN_CHOICES_VERSION, COLUMN_CHOICES_VERSION_KEY, PlotPanel,
+)
 from gui.signal_tree import MARGIN as SIGNAL_PANEL_MARGIN, SignalTreeWidget
 from gui.calculated_signal_dialog import CalculatedSignalDialog, CalculationWorker
 from gui.raw_frame_dialog import RawFrameDialog
@@ -420,8 +422,7 @@ class MainWindow(QMainWindow):
         # The signal panel's tree band is as high as this tab's time plot band.
         panel.plot_header.installEventFilter(self)
         panel.set_tag(self._plot_tag)
-        columns = read_setting(self._user_settings_path, 'signal_table_columns', {})
-        panel.set_column_choices(columns if isinstance(columns, dict) else {})
+        panel.set_column_choices(self._saved_column_choices())
         panel.set_raw_format_lookup(self._raw_format_of)
         panel.set_decoded_source(lambda: self.store)
         if self.plot_tabs.count():
@@ -1425,13 +1426,24 @@ class MainWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
+    def _saved_column_choices(self) -> dict:
+        """The signal table's columns as the user last chose them. Choices
+        saved before the defaults changed are dropped, once: back then every
+        column could start on, so a table showed them all."""
+        columns = read_setting(self._user_settings_path, 'signal_table_columns', {})
+        if (not isinstance(columns, dict)
+                or columns.get(COLUMN_CHOICES_VERSION_KEY) != COLUMN_CHOICES_VERSION):
+            return {}
+        return columns
+
     def _save_column_choices(self, choices: dict) -> None:
         # Every tab's signal table has the same columns. A tab that already
         # has them says nothing, so this ends with the last tab.
         for panel in self.plot_tabs.panels():
             panel.set_column_choices(choices)
         try:
-            write_setting(self._user_settings_path, 'signal_table_columns', dict(choices))
+            write_setting(self._user_settings_path, 'signal_table_columns',
+                          {**choices, COLUMN_CHOICES_VERSION_KEY: COLUMN_CHOICES_VERSION})
         except OSError as exc:
             self._log(f'Settings save warning: {exc}')
 
