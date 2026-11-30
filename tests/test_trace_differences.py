@@ -388,6 +388,113 @@ def test_the_row_menu_sets_either_cursor(dialog):
     assert (one, two) == ([1.5], [1.5])
 
 
+def _right_click(dialog, item, choice, monkeypatch, *, release=True, menu=True):
+    """Right-click *item* as the mouse does, its menu answered with *choice*.
+    The menu opens on the release on Windows; where it opens on the press,
+    the release goes to the menu (*release* False)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    # QMenu.exec cannot be patched on the class (PySide finds its own), so
+    # the menu the Trace builds is answered instead of shown.
+    build = type(dialog).row_menu.__get__(dialog)
+
+    class Answered:
+        def __init__(self, menu):
+            self.menu = menu
+
+        def exec(self, *_args):
+            action = next(a for a in self.menu.actions() if a.text() == choice)
+            action.trigger()
+            return action
+
+    monkeypatch.setattr(dialog, 'row_menu', lambda *args: Answered(build(*args)))
+    viewport = dialog.tree.viewport()
+    pos = dialog.tree.visualItemRect(item).center()
+    right, none = Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier
+    QTest.mousePress(viewport, right, none, pos)
+    if release:
+        QTest.mouseRelease(viewport, right, none, pos)
+    if menu:
+        QApplication.sendEvent(viewport, QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, pos, viewport.mapToGlobal(pos)))
+
+
+@pytest.fixture()
+def following(dialog):
+    """The Trace following Cursor 1, wired as the window wires it; the
+    times it asks for each cursor."""
+    dialog.follow_button.setChecked(True)
+    dialog.timeClicked.connect(dialog.follow_time)
+    one, two = [], []
+    dialog.timeClicked.connect(one.append)
+    dialog.cursor2Requested.connect(two.append)
+    return dialog, one, two
+
+
+def test_a_right_click_leaves_cursor_1_where_it_is(following, monkeypatch):
+    # A right-click picks the frame, and picking a frame while following
+    # moved Cursor 1 there: Set Cursor 2 here put both cursors on it.
+    from gui.raw_frame_dialog import _TIME
+    dialog, one, two = following
+    item = dialog.tree.topLevelItem(3)
+    _right_click(dialog, item, 'Set Cursor 2 here', monkeypatch)
+    assert one == []
+    assert two == [pytest.approx(float(item.text(_TIME)))]
+    assert dialog.tree.currentItem() is item        # the frame the menu was for
+
+
+def test_set_cursor_1_here_moves_cursor_1_once(following, monkeypatch):
+    from gui.raw_frame_dialog import _TIME
+    dialog, one, two = following
+    item = dialog.tree.topLevelItem(3)
+    _right_click(dialog, item, 'Set Cursor 1 here', monkeypatch)
+    assert (one, two) == ([pytest.approx(float(item.text(_TIME)))], [])
+
+
+@pytest.mark.parametrize('column', ['time', 'name'])
+def test_a_click_on_the_frame_right_clicked_moves_cursor_1(following, monkeypatch, column):
+    # The right-click left the frame picked without moving Cursor 1, so a
+    # click on it (on its Time cell) changes no pick; it must still bring
+    # Cursor 1 there, and only once.
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gui.raw_frame_dialog import _NAME, _TIME
+    dialog, one, _two = following
+    item = dialog.tree.topLevelItem(3)
+    _right_click(dialog, item, 'Set Cursor 2 here', monkeypatch)
+    cell = dialog.tree.indexFromItem(item, _TIME if column == 'time' else _NAME)
+    QTest.mouseClick(dialog.tree.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, dialog.tree.visualRect(cell).center())
+    assert one == [pytest.approx(float(item.text(_TIME)))]
+
+
+@pytest.mark.parametrize('release, menu', [(True, False), (False, True)],
+                         ids=['released-without-menu', 'menu-on-press'])
+def test_picking_frames_moves_cursor_1_again_after_a_right_click(
+        following, monkeypatch, release, menu):
+    from gui.raw_frame_dialog import _TIME
+    dialog, one, _two = following
+    _right_click(dialog, dialog.tree.topLevelItem(3), 'Collapse all', monkeypatch,
+                 release=release, menu=menu)
+    picked = dialog.tree.topLevelItem(6)
+    dialog.tree.setCurrentItem(picked)
+    assert one == [pytest.approx(float(picked.text(_TIME)))]
+
+
+def test_a_click_on_another_frame_moves_cursor_1_once(following):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gui.raw_frame_dialog import _TIME
+    dialog, one, _two = following
+    item = dialog.tree.topLevelItem(5)
+    QTest.mouseClick(dialog.tree.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, dialog.tree.visualItemRect(item).center())
+    assert one == [pytest.approx(float(item.text(_TIME)))]
+
+
 def test_the_main_window_wires_the_trace_to_the_plot(qapp, trace_store, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from gui import app_data
@@ -414,6 +521,60 @@ def test_the_main_window_wires_the_trace_to_the_plot(qapp, trace_store, monkeypa
         trace.cursor2Requested.emit(0.35)
         assert window.btn_cursor2.isChecked()
         assert window.plot_panel.v_line2.value() == pytest.approx(0.35)
+        trace.close()
+    finally:
+        window.store = None
+        window.close()
+        window.deleteLater()
+
+
+def test_set_cursor_2_here_keeps_the_trace_where_it_is(qapp, trace_store, monkeypatch,
+                                                       tmp_path):
+    # The plot tells of Cursor 1 whenever either cursor moves, so placing
+    # Cursor 2 sent the Trace back to Cursor 1's frame, away from the frame
+    # just right-clicked.
+    from types import SimpleNamespace
+    from PySide6.QtTest import QTest
+    from gui import app_data
+    from gui.main_window import MainWindow
+    from gui.raw_frame_dialog import _TIME
+    monkeypatch.setenv(app_data.DATA_DIR_ENV_VAR, str(tmp_path))
+    window = MainWindow('Osvanta Bus Log Analyzer', '00.00.99')
+    try:
+        window.store = SimpleNamespace(raw_frame_store=trace_store)
+        window.show()
+        qapp.processEvents()
+        window.btn_cursor1.setChecked(True)
+        window.plot_panel.move_cursor1(0.1)
+        window.show_raw_frames()
+        trace = window._raw_frame_dialog
+        trace.follow_button.setChecked(True)
+        QTest.qWait(200)                                  # the Trace shows Cursor 1's frame
+        tree = trace.tree
+        assert _time_of_current(trace) == pytest.approx(0.1)
+        item = tree.itemBelow(tree.itemBelow(tree.itemBelow(tree.currentItem())))
+        _right_click(trace, item, 'Set Cursor 2 here', monkeypatch)
+        QTest.qWait(200)                                  # past the Trace's follow pause
+        assert window.plot_panel.v_line.value() == pytest.approx(0.1)
+        assert window.plot_panel.v_line2.value() == pytest.approx(float(item.text(_TIME)))
+        assert tree.currentItem() is item
+        # Cursor 1 moving on is followed again.
+        window.plot_panel.move_cursor1(0.2)
+        QTest.qWait(200)
+        assert _time_of_current(trace) == pytest.approx(0.2)
+        # A frame picked in the Trace takes Cursor 1; Set Cursor 2 on another
+        # frame (switching Cursor 2 on) then leaves the Trace on that one too.
+        window.btn_cursor2.setChecked(False)
+        picked = tree.itemBelow(tree.currentItem())
+        tree.setCurrentItem(picked)
+        QTest.qWait(200)
+        assert window.plot_panel.v_line.value() == pytest.approx(float(picked.text(_TIME)))
+        item = tree.itemBelow(tree.itemBelow(picked))
+        _right_click(trace, item, 'Set Cursor 2 here', monkeypatch)
+        QTest.qWait(200)
+        assert window.plot_panel.v_line.value() == pytest.approx(float(picked.text(_TIME)))
+        assert window.plot_panel.v_line2.value() == pytest.approx(float(item.text(_TIME)))
+        assert tree.currentItem() is item
         trace.close()
     finally:
         window.store = None

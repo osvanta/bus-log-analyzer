@@ -353,17 +353,27 @@ def test_more_lists_what_is_folded_and_does_what_it_does(trace, qapp, monkeypatc
     assert actions['⇄ Follow Cursor 1'].isChecked() == following
     actions['⇄ Follow Cursor 1'].trigger()
     assert trace.follow_button.isChecked() is not following
+    anchors = _anchors(monkeypatch)
     actions['Filter…'].trigger()
     popup = trace._filter_popup
-    assert popup.isVisible() and _opened_under(popup, trace.more_button)
+    assert popup.isVisible() and anchors == [trace.more_button]
     popup.close()
 
 
-def _opened_under(popup, button) -> bool:
-    """At the button's lower left corner, give or take a window frame."""
-    from PySide6.QtCore import QPoint
-    corner = button.mapToGlobal(QPoint(0, button.height()))
-    return (popup.pos() - corner).manhattanLength() <= 6
+def _anchors(monkeypatch) -> list:
+    """The buttons Filter popups are opened under, in order. Where the popup
+    then lands (under or above, kept on the screen) is its own affair, tested
+    with it in test_trace_window_find."""
+    from gui.raw_frame_dialog import FilterPopup
+    anchors = []
+    real = FilterPopup.open_under
+
+    def open_under(popup, button):
+        anchors.append(button)
+        real(popup, button)
+
+    monkeypatch.setattr(FilterPopup, 'open_under', open_under)
+    return anchors
 
 
 def test_more_lists_only_what_is_folded(trace, qapp):
@@ -383,11 +393,12 @@ def test_follow_and_its_short_form_are_one_choice(trace, qapp):
     assert not trace.follow_button.isChecked() and not trace.follow_short_button.isChecked()
 
 
-def test_filter_opens_under_its_button_while_it_is_shown(trace, qapp):
+def test_filter_opens_under_its_button_while_it_is_shown(trace, qapp, monkeypatch):
     _width(trace, qapp, 1000)
+    assert not trace.filter_button.isHidden()
+    anchors = _anchors(monkeypatch)
     popup = trace.show_filter()
-    assert _opened_under(popup, trace.filter_button)
-    assert not _opened_under(popup, trace.more_button)
+    assert popup.isVisible() and anchors == [trace.filter_button]
     popup.close()
 
 

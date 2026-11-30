@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence,
-    QPainter,
+    QAction, QBrush, QColor, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon,
+    QKeySequence, QPainter,
     QPalette, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -25,7 +26,8 @@ from PySide6.QtWidgets import (
 
 from core import trace_query
 from core.bus_types import BusType, channel_label
-from core.raw_frame_store import FLAG_DECODED, FrameSearch, RawFrameStore
+from core.raw_frame_store import (FLAG_DECODED, FLAG_ERROR, FLAG_REMOTE, FrameSearch,
+                                  RawFrameStore)
 from core.trace_differences import previous_frames, window_differences
 from core.trace_query import ColourRule, Colouring, TraceCatalog, TraceFilter
 from gui.panel_area import HeaderBand
@@ -110,6 +112,16 @@ def _row(name: str = '', data: str = '') -> list[str]:
     return texts
 
 
+def _value_text(value) -> str:
+    """A signal's value as the Trace writes it. Scaling leaves float error
+    no database means (0.4 x 151 is 60.400000000000006), so a number is
+    rounded to 15 significant digits and then written as short as it reads;
+    a value label is written as it is."""
+    if isinstance(value, float) and math.isfinite(value):
+        return repr(float(f'{value:.15g}'))
+    return str(value)
+
+
 def _swatch(colour: str, size: int = 12) -> QIcon:
     pixmap = QPixmap(size, size)
     pixmap.fill(QColor(colour))
@@ -147,10 +159,13 @@ class _WindowRows:
     asked for (:class:`_FrameRow`)."""
 
     def __init__(self, tree: QTreeWidget, store: RawFrameStore, indices: list[int],
-                 delta, changed, numbers, is_hit, brushes: list, hit_brush: QBrush) -> None:
+                 kinds: list[int], delta, changed, numbers, is_hit, brushes: list,
+                 hit_brush: QBrush) -> None:
         self._tree = tree
         self._store = store
         self.indices = indices
+        # Each row's FLAG_ERROR and FLAG_REMOTE.
+        self._kinds = kinds
         self._delta_ms = None if delta is None else (delta * 1000).tolist()
         # Which bytes changed, as one text of 0 and 1 for all the rows.
         self._marks = self._width = None
@@ -199,7 +214,7 @@ class _WindowRows:
             shown = self._marks[at:at + len(data)]
             if '1' not in shown:
                 shown = ''
-        return [
+        texts = [
             f'{rec.time_s:.6f}',
             delta_text,
             ch_text,
@@ -208,7 +223,22 @@ class _WindowRows:
             rec.direction,
             str(rec.dlc),
             data.hex(' ').upper(),
-        ], shown
+        ]
+        kind = self._kinds[position]
+        if kind & FLAG_ERROR:
+            # What the logger recorded of it: most record no ID, no length
+            # and, in an ASC file, no direction.
+            texts[_ID] = f'{rec.arbitration_id:X}' if rec.arbitration_id else ''
+            texts[_NAME] = 'Error frame'
+            if rec.direction == 'Unknown':
+                texts[_DIR] = ''
+            if not rec.dlc:
+                texts[_DLC] = ''
+        elif kind & FLAG_REMOTE:
+            # It asks for the frame of its ID: its length is the one asked
+            # for, and it carries no data (so no byte of it is marked changed).
+            texts[_DATA] = 'Remote request'
+        return texts, shown
 
     def fill(self, item: QTreeWidgetItem, position: int) -> None:
         """Write row *position* into its *item*. The table is not told: the
@@ -476,7 +506,31 @@ class FilterPopup(QFrame):
         self._layout.setContentsMargins(10, 8, 10, 8)
         self._layout.setSpacing(2)
         self.boxes: dict[str, QCheckBox] = {}
+        self._button: QWidget | None = None
         self.build()
+
+    def open_under(self, button: QWidget) -> None:
+        """Open under *button*, or above it where the screen has no room
+        under it; on the screen either way, as the list grows or shrinks."""
+        self._button = button
+        self._place()
+        self.show()
+        self._place()       # a platform may shift a window as it shows it
+
+    def _place(self) -> None:
+        button = self._button
+        if button is None:
+            return
+        corner = button.mapToGlobal(QPoint(0, button.height()))
+        rect = QRect(corner, self.size())
+        screen = QGuiApplication.screenAt(corner) or button.screen()
+        if screen is not None:
+            room = screen.availableGeometry()
+            if rect.bottom() > room.bottom():
+                rect.moveBottom(button.mapToGlobal(QPoint(0, 0)).y() - 1)
+            rect.moveLeft(max(room.left(), min(rect.left(), room.right() + 1 - rect.width())))
+            rect.moveTop(max(room.top(), min(rect.top(), room.bottom() + 1 - rect.height())))
+        self.move(rect.topLeft())
 
     def build(self) -> None:
         while self._layout.count():
@@ -553,6 +607,7 @@ class FilterPopup(QFrame):
         self._layout.addSpacing(6)
         self._layout.addWidget(reset)
         self.adjustSize()
+        self._place()
 
     def _remove(self, number: int) -> None:
         self._dialog.remove_colour_rule(number)
@@ -676,6 +731,12 @@ class RawFrameDialog(QDialog):
         # its own selection so that move does not ask for a cursor in turn.
         self._follow_time: float | None = None
         self._following = False
+        # The time of Cursor 1 whose frame the Trace last showed: the plot
+        # tells of Cursor 1 whenever either cursor moves.
+        self._followed: float | None = None
+        # A right button press on the table: the frame it picks is for its
+        # menu, and does not move Cursor 1.
+        self._right_press = False
         self._follow_timer = QTimer(self)
         self._follow_timer.setSingleShot(True)
         self._follow_timer.setInterval(_FOLLOW_PAUSE_MS)
@@ -862,6 +923,7 @@ class RawFrameDialog(QDialog):
         self.time_bar.stepRequested.connect(self.big_step)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.currentItemChanged.connect(self._on_current_changed)
+        self.tree.itemClicked.connect(self._on_item_clicked)
         self.follow_button.toggled.connect(self._on_follow_toggled)
         self.follow_button.toggled.connect(self.follow_short_button.setChecked)
         self.follow_short_button.toggled.connect(self.follow_button.setChecked)
@@ -1216,8 +1278,7 @@ class RawFrameDialog(QDialog):
         popup = self._filter_popup = FilterPopup(self)
         # Under Filter, or under » while Filter is folded into it.
         under = self.filter_button if not self.filter_button.isHidden() else self.more_button
-        popup.move(under.mapToGlobal(QPoint(0, under.height())))
-        popup.show()
+        popup.open_under(under)
         return popup
 
     def _update_filter_button(self) -> None:
@@ -1469,7 +1530,11 @@ class RawFrameDialog(QDialog):
             if event.type() in _REFOLD_EVENTS:
                 self._fold_header()
             return super().eventFilter(watched, event)
-        if watched is self.tree.viewport() and event.type() == QEvent.Type.Wheel:
+        if watched is self.tree.viewport() and event.type() == QEvent.Type.MouseButtonPress:
+            self._right_press = event.button() == Qt.MouseButton.RightButton
+        elif watched is self.tree.viewport() and event.type() == QEvent.Type.MouseButtonRelease:
+            self._right_press = False
+        elif watched is self.tree.viewport() and event.type() == QEvent.Type.Wheel:
             bar = self.tree.verticalScrollBar()
             delta = event.angleDelta().y()
             if delta < 0 and bar.value() >= bar.maximum():
@@ -1578,15 +1643,19 @@ class RawFrameDialog(QDialog):
         brushes = [None] + [_tint(rule.colour, _ROW_ALPHA) for rule in self._rules]
         hit_brush = _tint(HIT_COLOUR, _HIT_ALPHA)
 
+        decoded: list = []
+        kinds: list = []
+        if indices:
+            flags = np.frombuffer(self._raw_store.flags, dtype=np.uint8)[index_array]
+            kind = flags & np.uint8(FLAG_ERROR | FLAG_REMOTE)
+            kinds = kind.tolist()
+            # An error or remote frame carries no message to open.
+            decoded = (((flags & np.uint8(FLAG_DECODED)) != 0) & (kind == 0)).tolist()
         # The rows are made empty and written when first shown (_FrameRow):
         # a move of Cursor 1 to another part of the file waited 0.35 s for
         # 5,000 rows of which forty are seen.
-        rows = _WindowRows(self.tree, self._raw_store, indices, delta, changed,
+        rows = _WindowRows(self.tree, self._raw_store, indices, kinds, delta, changed,
                            numbers, is_hit, brushes, hit_brush)
-        decoded: list = []
-        if indices:
-            flags = np.frombuffer(self._raw_store.flags, dtype=np.uint8)[index_array]
-            decoded = ((flags & np.uint8(FLAG_DECODED)) != 0).tolist()
         top_items: list[QTreeWidgetItem] = []
         for position, opens in enumerate(decoded):
             top = _FrameRow(rows, position)
@@ -1731,7 +1800,16 @@ class RawFrameDialog(QDialog):
                 best = [(-1.0, -1), (-1.0, -1)]
                 for at, (texts, shown) in enumerate(cells):
                     data = texts[col].split(' ')
-                    width = sum(map(plain.__getitem__, data)) + space * (len(data) - 1)
+                    try:
+                        width = sum(map(plain.__getitem__, data)) + space * (len(data) - 1)
+                    except KeyError:
+                        # Words, not bytes (a remote request): Qt is asked
+                        # once for each text, as in the other columns.
+                        width = known.get(texts[col])
+                        if width is None:
+                            width = known[texts[col]] = measured(rows[at], col)
+                        widest = max(widest, width)
+                        continue
                     if width > best[0][0]:
                         best[0] = (width, rows[at])
                     if marked and shown:
@@ -1877,10 +1955,20 @@ class RawFrameDialog(QDialog):
         return True
 
     def _on_current_changed(self, current, _previous) -> None:
-        if self._following or current is None or not self.follow_button.isChecked():
+        if (self._following or self._right_press or current is None
+                or not self.follow_button.isChecked()):
             return
         index = self._current_frame()
         if index is not None:
+            self.timeClicked.emit(self._frame_time(index))
+
+    def _on_item_clicked(self, _item, _column) -> None:
+        """A click on the frame already picked brings Cursor 1 there too: a
+        right-click picks a frame without moving it."""
+        if not self.follow_button.isChecked():
+            return
+        index = self._current_frame()
+        if index is not None and self._frame_time(index) != self._follow_time:
             self.timeClicked.emit(self._frame_time(index))
 
     def _on_follow_toggled(self, on: bool) -> None:
@@ -1902,7 +1990,10 @@ class RawFrameDialog(QDialog):
         self._follow_time = t
         self.cursor_label.setText(f'Cursor 1: {t:.6f} s')
         self.time_bar.set_cursor(t)
-        self._follow_timer.start()
+        # Told again of a Cursor 1 whose frame is shown (Cursor 2 moved), the
+        # Trace stays where it is: on the frame just right-clicked, say.
+        if t != self._followed:
+            self._follow_timer.start()
 
     def _follow_now(self) -> None:
         t = self._follow_time
@@ -1910,6 +2001,7 @@ class RawFrameDialog(QDialog):
             return
         current = self._current_frame()
         if current is not None and self._frame_time(current) == t:
+            self._followed = t
             return          # picked here: that frame stays the current one
         if not self._total_matching():
             return
@@ -1917,14 +2009,22 @@ class RawFrameDialog(QDialog):
         if not self._win_start <= position < self._win_start + _WINDOW:
             self._set_window(position - _WINDOW // 2)
         self._select_frame(self._frame_index(position))
+        self._followed = t
 
     # ── Right-click ──────────────────────────────────────────────────────
 
     def _show_row_menu(self, pos) -> None:
+        # Where a press opens the menu, its release goes to the menu.
+        self._right_press = False
         item = self.tree.itemAt(pos)
         if item is None:
             return
-        self.tree.setCurrentItem(item)
+        # The frame is picked for the menu; Cursor 1 moves only if asked to.
+        self._following = True
+        try:
+            self.tree.setCurrentItem(item)
+        finally:
+            self._following = False
         index = self._current_frame()
         if index is None:
             return
@@ -2027,11 +2127,11 @@ class RawFrameDialog(QDialog):
 
         hit_brush = _tint(HIT_COLOUR, _HIT_ALPHA)
         for s in samples:
-            val_str = f'{s.value} {s.unit}'.strip()
-            child = QTreeWidgetItem(_row(name=s.signal_name, data=val_str))
+            shown = _value_text(s.value)
+            child = QTreeWidgetItem(_row(name=s.signal_name, data=f'{shown} {s.unit}'.strip()))
             child.setData(0, Qt.ItemDataRole.UserRole, -2)
             child.setData(_NAME, _SIGNAL_ROLE,
-                          (s.message_name, s.signal_name, s.numeric_value, str(s.value)))
+                          (s.message_name, s.signal_name, s.numeric_value, shown))
             if self._marks(child):
                 child.setBackground(_NAME, hit_brush)
                 child.setBackground(_DATA, hit_brush)

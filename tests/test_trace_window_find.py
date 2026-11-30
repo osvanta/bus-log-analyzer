@@ -174,6 +174,44 @@ def test_the_filter_popup_is_one_list_of_checkboxes(window):
         popup.close()
 
 
+@pytest.mark.parametrize('edge', ['bottom', 'right', 'tall'])
+def test_the_filter_popup_stays_on_the_screen(window, qapp, edge):
+    # It opened under its button whatever room there was: with the Trace at
+    # the foot of the screen it ran off the bottom.
+    for number in range(16 if edge == 'tall' else 4):     # a longer list
+        window.colour_when(f'Temp > {50 + number}', '#d29922')
+    button = window.filter_button
+    room = button.screen().availableGeometry()
+    corner = button.mapToGlobal(QPoint(0, button.height()))
+    if edge == 'bottom':                    # no room under the button
+        window.move(window.x(), window.y() + room.bottom() - 10 - corner.y())
+    elif edge == 'right':                   # the button at the screen's right edge
+        window.move(window.x() + room.right() - 40 - corner.x(), window.y())
+    else:                                   # room neither under nor above it
+        window.move(window.x(), window.y() + room.center().y() - corner.y())
+    qapp.processEvents()
+    assert button.mapToGlobal(QPoint(0, button.height())) != corner     # it moved
+    popup = window.show_filter()
+    try:
+        frame = popup.frameGeometry()
+        assert room.contains(frame), (room, frame)
+        top = button.mapToGlobal(QPoint(0, 0)).y()
+        if edge == 'tall':
+            assert frame.height() > max(top - room.top(), room.bottom() - top)
+            return
+        if edge == 'bottom':
+            assert frame.bottom() < top                   # above its button
+        else:
+            assert frame.top() == top + button.height()   # still under it
+        popup._remove(1)                                  # a shorter list
+        frame = popup.frameGeometry()
+        assert room.contains(frame), (room, frame)
+        if edge == 'bottom':
+            assert frame.bottom() == top - 1              # against its button
+    finally:
+        popup.close()
+
+
 def test_colour_this_id_tints_its_rows(window):
     from gui.raw_frame_dialog import _ID, _TIME
 
