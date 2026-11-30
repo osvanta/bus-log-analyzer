@@ -110,6 +110,8 @@ class _Panel:
     floatable: bool
     # Where the panel goes when opened again: {'with': key}, {'beside': key,
     # 'side': side, 'share': fraction}, or {'edge': side, 'share': fraction}.
+    # A home beside several places at once, along the foot of a row of them
+    # say, names all their panels as well: 'span': [key, ...].
     home: dict = field(default_factory=dict)
     name_label: QLabel | None = None
     window: PanelWindow | None = None
@@ -777,12 +779,15 @@ class PanelArea(QWidget):
             beside.add(key, panel.widget, panel.title)
         else:
             group = self._new_group(key)
-            target = self._group_of(home.get('beside')) if home.get('beside') else None
             side = home.get('side') if home.get('side') in SIDES else 'right'
             share = home.get('share')
             share = min(max(float(share), 0.05), 0.95) if isinstance(share, (int, float)) else 0.4
+            target = self._neighbour(home, side) if self._groups(but=group) else None
             if not self._groups(but=group):
                 self._root.addWidget(group)
+            elif target is self._root:
+                # Beside every place there is: along that edge of the tab.
+                self._add_at_edge(group, side, share)
             elif target is not None:
                 whole = home.get('whole')
                 self._split_beside(target, group, side, share,
@@ -1199,7 +1204,7 @@ class PanelArea(QWidget):
                         own = sizes[index] if index < len(sizes) else 0
                         other = sizes[at] if at < len(sizes) else 0
                         share = own / (own + other) if own and other else 0.4
-                        home = {'beside': near[0], 'side': side, 'share': share}
+                        home = {'beside': near[0], 'side': side, 'share': share, 'span': near}
                         if own and len(sizes) == len(children):
                             home['whole'] = own / sum(sizes)
                         return home
@@ -1273,10 +1278,59 @@ class PanelArea(QWidget):
         whole = own / sum(sizes) if own > 0 else None
         if not near:
             return {'edge': side}
-        home = {'beside': near[0], 'side': side, 'share': share}
+        # Every panel of the neighbour, which may be several places: a
+        # panel along the foot of a row goes back along all of it.
+        home = {'beside': near[0], 'side': side, 'share': share, 'span': near}
         if whole is not None:
             home['whole'] = whole
         return home
+
+    def _neighbour(self, home: dict, side: str) -> QWidget | None:
+        """What a home says its panel lay beside, as one widget in the tab:
+        the place of its 'beside' panel, or, beside several places at once,
+        the smallest part of the tab that holds those still here. The panel
+        lay along all of them, so it goes back along all of them: a run of a
+        splitter's children short of the whole is gathered into a splitter of
+        its own first. The root means the whole tab: along its edge."""
+        span = home.get('span') if isinstance(home.get('span'), list) else []
+        keys = [key for key in span if isinstance(key, str)]
+        if not keys and isinstance(home.get('beside'), str):
+            keys = [home['beside']]
+        groups: list[PanelGroup] = []
+        for key in keys:
+            group = self._group_of(key)
+            if group is not None and group not in groups:
+                groups.append(group)
+        if len(groups) < 2:
+            return groups[0] if groups else None
+        common = groups[0].parentWidget()
+        while common is not self._root and not all(common.isAncestorOf(group) for group in groups):
+            common = common.parentWidget()
+        held = [index for index in range(common.count())
+                if any(common.widget(index) is group or common.widget(index).isAncestorOf(group)
+                       for group in groups)]
+        first, last = min(held), max(held)
+        if common.orientation() == _orientation(side):
+            # The run lies the panel's way: it goes in at the run's end.
+            return common.widget(first if _first(side) else last)
+        if first == 0 and last == common.count() - 1:
+            return common
+        return self._gather(common, first, last)
+
+    def _gather(self, splitter: QSplitter, first: int, last: int) -> QSplitter:
+        """Gather a splitter's children first to last into a splitter of
+        their own, the same way, in their place and their room."""
+        sizes = splitter.sizes()
+        run = [splitter.widget(index) for index in range(first, last + 1)]
+        inner = _new_splitter(splitter.orientation())
+        # Inserted first, so it is Qt's to keep, not Python's to collect.
+        splitter.insertWidget(first, inner)
+        for widget in run:
+            inner.addWidget(widget)
+            widget.show()
+        inner.setSizes(sizes[first:last + 1])
+        splitter.setSizes(sizes[:first] + [sum(sizes[first:last + 1])] + sizes[last + 1:])
+        return inner
 
     def _keys_in(self, widget: QWidget) -> list[str]:
         if isinstance(widget, PanelGroup):
@@ -1298,9 +1352,10 @@ class PanelArea(QWidget):
         if not group.keys():
             self._remove_group(group)
 
-    def _split_beside(self, target: PanelGroup, group: PanelGroup, side: str, share: float,
+    def _split_beside(self, target: QWidget, group: PanelGroup, side: str, share: float,
                       whole: float | None = None) -> None:
-        """Put group on a side of target: share is its part of the two, or,
+        """Put group on a side of target, a place or a splitter of places,
+        never the root: share is its part of the two, or,
         in a row of more, whole its part of the row, the others giving way
         alike, so a panel reopened gets the size it had."""
         self._given.clear()
