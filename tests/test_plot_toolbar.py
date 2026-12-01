@@ -125,8 +125,7 @@ def test_a_configurations_layout_shows_on_the_picker(window):
 def test_display_switches_between_step_and_straight_lines(window):
     panel = window.plot_panel
     entries = _entries(window.btn_display)
-    assert list(entries) == ['Step lines', 'Straight lines', 'Show data points', 'Hide lines',
-                             'Show panel titles']
+    assert list(entries) == ['Step lines', 'Straight lines', 'Show data points', 'Hide lines']
     assert entries['Step lines'].isChecked() and not entries['Straight lines'].isChecked()
     entries['Straight lines'].trigger()
     assert not panel.step_lines()
@@ -324,17 +323,3 @@ def test_views_trace_follows_its_action(window, monkeypatch):
 def test_trace_is_not_on_the_top_row(window):
     toolbar = window.title_row.toolbar
     assert window._act_can_trace not in toolbar.actions()
-
-
-def test_display_keeps_panel_titles_in_view_on_request(window, qapp):
-    from gui.user_settings import read_setting
-
-    titles = _entries(window.btn_display)['Show panel titles']
-    assert titles.isCheckable() and not titles.isChecked()
-    titles.trigger()
-    assert all(panel.panels.titles_shown() for panel in window.plot_tabs.panels())
-    assert read_setting(window._user_settings_path, 'panel_titles_shown') is True
-    # A tab added later shows them too.
-    window.plot_tabs.add_tab()
-    assert window.plot_panel.panels.titles_shown()
-    assert _entries(window.btn_display)['Show panel titles'].isChecked()

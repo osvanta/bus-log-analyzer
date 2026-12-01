@@ -50,6 +50,12 @@ _LAST_FOLD = 4
 #: the panel's name shown in it or taken out.
 _REFOLD_EVENTS = (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide,
                   QEvent.Type.FontChange, QEvent.Type.StyleChange)
+#: The same for a widget in the header row: not its resizing, which the row's
+#: layout does, and a fold then would come too late for that layout pass; but
+#: its asking for a new layout, as the panel's buttons do when one of them
+#: shows or goes (Maximise, not in a window of its own).
+_CHILD_REFOLD_EVENTS = tuple(kind for kind in _REFOLD_EVENTS
+                             if kind != QEvent.Type.Resize) + (QEvent.Type.LayoutRequest,)
 
 
 def _least_width(widget: QWidget) -> int:
@@ -804,7 +810,8 @@ class RawFrameDialog(QDialog):
         # Its header band (gui.panel_area), across the top of its panel.
         self.header = HeaderBand()
         top_row = QHBoxLayout(self.header)
-        top_row.setContentsMargins(6, 2, 6, 2)
+        # Right: the panel's maximise, undock and close (gui.panel_area).
+        top_row.setContentsMargins(6, 2, 0, 2)
         # A spacing of its own, the same between any two buttons, so that
         # the room each fold needs can be added up (_row_needs).
         top_row.setSpacing(_HEADER_SPACING)
@@ -820,6 +827,12 @@ class RawFrameDialog(QDialog):
         top_row.addWidget(self.follow_short_button)
         top_row.addWidget(self.more_button)
         self._header_row = top_row
+        # The row's own widgets, which _fold_header shows and hides; others
+        # put in the row (the panel's buttons) take their room as they are.
+        self._own_header = (self.name_label, self.search_edit, self.hit_label,
+                            self.prev_button, self.next_button, self.only_hits_button,
+                            self.filter_button, self.follow_button,
+                            self.follow_short_button, self.more_button)
         self._fold = 0
         self._folding = False
 
@@ -1316,7 +1329,7 @@ class RawFrameDialog(QDialog):
         """The width the header row needs at *fold*, its search box *search*
         wide, added up as its layout does: margins, each widget's least
         width, one spacing between two widgets and the fixed space."""
-        widgets = self._fold_widgets(fold)
+        widgets = self._fold_widgets(fold) + self.header_extras()
         if not self.name_label.isHidden():
             widgets.insert(0, self.name_label)
         margins = self._header_row.contentsMargins()
@@ -1325,6 +1338,15 @@ class RawFrameDialog(QDialog):
         for widget in widgets:
             need += search if widget is self.search_edit else _least_width(widget)
         return need
+
+    def header_extras(self) -> list[QWidget]:
+        """The widgets others put in the header row, shown: the panel's
+        maximise, undock and close. They never fold."""
+        row = self._header_row
+        found = (row.itemAt(index).widget() for index in range(row.count()))
+        return [widget for widget in found
+                if widget is not None and not widget.isHidden()
+                and not any(widget is own for own in self._own_header)]
 
     def search_room(self) -> tuple[int, int]:
         """The search box's least width, and the useful width it keeps until
@@ -1526,8 +1548,21 @@ class RawFrameDialog(QDialog):
             self.slide(-1)
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is self.header or watched is self.name_label:
+        if watched is self.header and event.type() == QEvent.Type.ChildAdded:
+            # Put in its row by another (the panel's buttons): shown or
+            # hidden, it changes the room the row has.
+            child = event.child()
+            if child.isWidgetType() and not any(child is own for own in self._own_header):
+                child.installEventFilter(self)
+            return super().eventFilter(watched, event)
+        if watched is self.header:
             if event.type() in _REFOLD_EVENTS:
+                self._fold_header()
+            return super().eventFilter(watched, event)
+        if (watched is self.name_label
+                or (isinstance(watched, QWidget) and watched.parentWidget() is self.header
+                    and not any(watched is own for own in self._own_header))):
+            if event.type() in _CHILD_REFOLD_EVENTS:
                 self._fold_header()
             return super().eventFilter(watched, event)
         if watched is self.tree.viewport() and event.type() == QEvent.Type.MouseButtonPress:

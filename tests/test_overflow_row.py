@@ -318,10 +318,13 @@ def test_the_table_lines_up_with_the_time_plot(qapp, window):
     # the header takes in the plot's title row too.
     panel.set_table_view(True)
     assert_lined_up(panel)
-    panel.panels.set_titles_shown(True)
+    # The plot sharing its place with the Table, its tabs head it: the
+    # header takes them in too.
+    apart = panel.panels.describe()
+    panel.panels.restore_layout({'tree': {'panels': ['plot', 'table'], 'current': 'plot'}})
     assert_lined_up(panel)
     assert panel.table.horizontalHeader().height() > panel.plot_header.height()
-    panel.panels.set_titles_shown(False)
+    panel.panels.restore_layout(apart)
     assert_lined_up(panel)
     assert top_and_bottom(panel.table.horizontalHeader()) == top_and_bottom(panel.plot_header)
     window.resize(1400, 600)
@@ -518,18 +521,17 @@ def test_the_cursor_readout_heads_the_plot_and_the_file_name_lies_under_it(qapp,
     assert [label for label in panel.findChildren(QLabel)
             if label.isVisible() and under_plot(label)] == [panel.file_name_label]
 
-    # With another panel beside it, its title, shown at the card's top
-    # edge, covers the band exactly.
+    # With another panel beside it, its maximise stands at the band's right
+    # end, and no title row is put above it.
     def on_screen(widget):
         return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
 
     panel.set_table_view(True)
     qapp.processEvents()
-    area._timer.stop()
-    area.peek(card, hold=60)
-    qapp.processEvents()
-    assert on_screen(card.strip) == on_screen(header)
-    area.peek(None)
+    buttons = area.panel('plot').buttons
+    assert buttons.isVisible() and buttons.parentWidget() is header
+    assert on_screen(buttons).right() == on_screen(header).right()
+    assert not card.strip.isVisible()
 
 
 def test_plotting_the_first_signal_resizes_neither_plot_nor_table(qapp, window):

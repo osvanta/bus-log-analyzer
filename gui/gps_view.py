@@ -43,7 +43,7 @@ from core import map_tiles
 from core.signal_store import SignalSeries
 from core.xy_data import color_steps
 from gui.map_background import MapBackground
-from gui.panel_area import STRIP_BUTTON_SIZE, TITLE_BUTTONS_ROOM, HeaderBand
+from gui.panel_area import STRIP_BUTTON_SIZE, HeaderBand
 from gui.plot_icons import plot_icon
 from gui.plot_painting import PlotView, PreparedViewBox
 from gui.xy_view import _ColorScale, _ElidedLabel, _backdrop, duration_text, scale_color
@@ -293,7 +293,7 @@ class GPSView(QWidget):
         top.addWidget(self.name_label)
         top.addWidget(self.summary, 1)
         top.addWidget(self.settings_button)
-        top.addSpacing(TITLE_BUTTONS_ROOM)
+        # Its panel's maximise, undock and close follow (gui.panel_area).
 
         # ── Its settings, in the box the gear opens ──────────────────────
         self.settings_box = QFrame(self, Qt.WindowType.Popup)

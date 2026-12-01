@@ -1552,7 +1552,8 @@ class PlotPanel(QWidget):
         # table beside it, which would draw every stacked row once more.
         self.plot_header = HeaderBand()
         _header = QHBoxLayout(self.plot_header)
-        _header.setContentsMargins(6, 0, 6, 0)
+        # Right: the panel's maximise, beside other panels (gui.panel_area).
+        _header.setContentsMargins(6, 0, 0, 0)
         _header.setSpacing(0)
         _header.addWidget(self.cursor_label, stretch=1)
         self.plot_card = QWidget()
@@ -1565,11 +1566,12 @@ class PlotPanel(QWidget):
         # The time plot stays: a tab keeps one.
         self.panels.add('plot', self.plot_card, self._plot_name,
                         closable=False, floatable=False, home={'edge': 'left'},
-                        rename=self.rename_plot)
+                        rename=self.rename_plot, header=self.plot_header)
         # Where the table opens the first time: right of the plots. XY views
         # go right of everything (_make_xy_view).
         self.panels.add('table', self.tabular, 'Table',
-                        home={'beside': 'plot', 'side': 'right', 'share': self._TABLE_VIEW_SHARE})
+                        home={'beside': 'plot', 'side': 'right', 'share': self._TABLE_VIEW_SHARE},
+                        name_label=self.tabular.name_label, header=self.tabular.header)
         self.panels.panelClosed.connect(self._on_panel_closed)
         self.panels.panelsChanged.connect(self._sync_xy_views)
         _root.addWidget(self.panels, stretch=1)
@@ -4009,7 +4011,7 @@ class PlotPanel(QWidget):
         self.panels.add(key, view, name, home=home, name_label=view.name_label,
                         rename=lambda: self.panels.edit_title(key, MAX_PLOT_NAME),
                         settings=view.open_settings, settings_button=view.settings_button,
-                        delete=lambda: self.delete_xy_view(key))
+                        delete=lambda: self.delete_xy_view(key), header=view.header)
         return view
 
     def delete_xy_view(self, key: str) -> None:

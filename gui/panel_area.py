@@ -20,15 +20,15 @@ next, where the splitters are dragged. A panel's own header row is a
 HeaderBand across the top of its card. Card draws the same card round a
 widget beside the panels: the signal table, level with the time plot's card.
 
-A panel's title is drawn as the plot tabs are (gui.tab_drawing). A title row
-costs room, as a window's caption would, so a panel alone in its place shows
-its title only while the pointer rests on the panel's top edge, where a short
-mark shows that it can; the title folds away once the pointer leaves.
-set_titles_shown() keeps every title in view instead. Panels sharing a place
-always show their tabs, which are how you switch between them, and a panel
-alone in the whole tab shows no title at all, so a tab with only its time
-plot looks as it always did. A panel may hand over a label of its own row
-for its name, shown while its title is not.
+A panel's title is drawn as the plot tabs are (gui.tab_drawing). Panels
+sharing a place show their titles as a row of tabs, which are how you switch
+between them, with the place's buttons at the row's right end. A title row
+costs room, as a window's caption would, so a panel alone in its place has
+none: it hands over its own header, and its maximise, undock and close
+(PanelButtons) stand at that header's right end, always in view, beside the
+label it hands over for its name. A panel without a header of its own shows
+its title row instead. A panel alone in the whole tab shows neither, so a tab
+with only its time plot looks as it always did.
 
 describe() gives the arrangement as a configuration keeps it, and
 restore_layout() puts it back. Sizes are kept as fractions of the room, so an
@@ -37,12 +37,11 @@ arrangement made on a large screen fits a small one.
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPalette, QPen
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -62,42 +61,24 @@ from gui.tab_drawing import _OUTLINE, STRIP_INDENT, TAB_HEIGHT, TabBar, _NameEdi
 
 SIDES = ('left', 'right', 'top', 'bottom')
 
-#: How long the pointer rests on a panel's top edge before its title shows,
-#: and how long after it leaves before the title folds: as the rail did.
-PEEK_DELAY = 0.12
-FOLD_DELAY = 0.35
-#: How long a title clicked out by its mark, or shown by the keyboard, stays.
-HOLD_DELAY = 2.5
-#: The top edge: this far above a panel and this far into it.
-EDGE_ABOVE = 8
-EDGE_BELOW = 4
-_POLL_MS = 60
-_TOLERANCE = 1e-6            # seconds, against rounding in the times compared
-#: The mark on a panel's top edge that says a title can be shown there.
-GRIP_WIDTH = 36
-GRIP_HEIGHT = 3
-#: A title's buttons: their size, the room between them and after the last.
+#: A title's buttons, and a panel's own: their size, the room between them
+#: and after the last.
 STRIP_BUTTON_SIZE = 20
 _STRIP_SPACING = 1
 _STRIP_RIGHT = 2
-#: The room a title's maximise, undock and close take at its right end. A
-#: panel's gear goes just left of them, in its title and in its own row alike.
-TITLE_BUTTONS_ROOM = 3 * STRIP_BUTTON_SIZE + 3 * _STRIP_SPACING + _STRIP_RIGHT
 #: A place's card: its outline's rounding, how far inside its edge the panel
 #: starts (the 1-px outline and the room inside it), and the gap between
 #: two cards, where the splitter between them is dragged.
 CARD_RADIUS = 6
 CARD_INSET = 3
 GUTTER = 6
-#: The grip mark's colour, quieter than the outline.
-_GRIP = _OUTLINE * 0.6
 #: A header band's shade off the card, and its hairline's.
 _BAND = 0.05
 _BAND_LINE = _OUTLINE * 0.5
 
 # How a place shows its title.
 ROW = 'row'          # a title row above the panel, always
-OVERLAY = 'overlay'  # over the panel's top, while the pointer is at its edge
+OWN = 'own'          # none: the panel's own header has its buttons
 NONE = 'none'        # none: the panel is alone in the tab
 
 
@@ -123,6 +104,9 @@ class _Panel:
     settings_button: QWidget | None = None
     # Deletes the panel for good (a view the user added): from its menu.
     delete: Callable[[], None] | None = None
+    # The panel's own header, and its buttons at the header's right end.
+    header: QWidget | None = None
+    buttons: PanelButtons | None = None
 
 
 def _horizontal(side: str) -> bool:
@@ -289,51 +273,46 @@ class _StripButton(QAbstractButton):
 
 class _GroupStrip(_TabStrip):
     """A place's title: its tabs, drawn as the plot tabs are, and its
-    buttons. Over the panel it is filled, so the panel does not show through."""
+    buttons."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.overlay = False
         self.setFixedHeight(TAB_HEIGHT)
 
-    def paintEvent(self, event) -> None:
-        if self.overlay:
-            painter = QPainter(self)
-            painter.fillRect(self.rect(), self.palette().color(QPalette.ColorRole.Window))
-            painter.end()
-        super().paintEvent(event)
 
+class PanelButtons(QWidget):
+    """A panel's maximise (restore while it fills the tab), undock (dock
+    back in its own window) and close, at the right end of its own header:
+    in view whenever the panel shows no title row. A right-click opens the
+    panel's menu."""
 
-class _Grip(QWidget):
-    """The short mark on a panel's top edge: a title can be shown there.
-    A click shows it for a while."""
+    def __init__(self, area: PanelArea, key: str) -> None:
+        super().__init__()
+        self.key = key
+        self.max_button = _StripButton('maximise', self)
+        self.window_button = _StripButton('undock', self)
+        self.close_button = _StripButton('close', self)
+        self.max_button.clicked.connect(lambda: area.maximise(key))
+        self.window_button.clicked.connect(lambda: area.move_panel(key))
+        self.close_button.clicked.connect(lambda: area.close_panel(key, user=True))
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, _STRIP_RIGHT, 0)
+        row.setSpacing(_STRIP_SPACING)
+        for button in (self.max_button, self.window_button, self.close_button):
+            row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda pos: area.show_panel_menu(key, self.mapToGlobal(pos)))
 
-    clicked = Signal()
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        # Larger than the mark, so it is easy to hit.
-        self.setFixedSize(GRIP_WIDTH + 16, GRIP_HEIGHT + 7)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip('Show this panel’s title')
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def paintEvent(self, event) -> None:
-        palette = self.palette()
-        color = _mix(palette.color(QPalette.ColorRole.Window),
-                     palette.color(QPalette.ColorRole.WindowText), _GRIP)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
-        painter.drawRoundedRect(QRectF((self.width() - GRIP_WIDTH) / 2, 2, GRIP_WIDTH, GRIP_HEIGHT),
-                                GRIP_HEIGHT / 2, GRIP_HEIGHT / 2)
+    def show_for(self, panel: _Panel, maximised: bool) -> None:
+        """The buttons *panel* has where it is now."""
+        in_window = panel.window is not None
+        self.max_button.set_kind('restore' if maximised else 'maximise')
+        self.max_button.setVisible(not in_window)
+        self.window_button.set_kind('dock' if in_window else 'undock')
+        self.window_button.setVisible(panel.floatable)
+        self.close_button.setVisible(panel.closable)
 
 
 def card_outline_color(widget: QWidget) -> QColor:
@@ -382,7 +361,6 @@ class PanelGroup(QWidget):
         self.in_window = in_window
         self._keys: list[str] = []
         self._mode = NONE
-        self.peeked = False
 
         self.strip = _GroupStrip(self)
         self.bar = TabBar(close_tip='Close panel')
@@ -425,10 +403,6 @@ class PanelGroup(QWidget):
         self._layout.setSpacing(0)
         self._layout.addWidget(self.stack)
         self.strip.hide()
-
-        self.grip = _Grip(self)
-        self.grip.clicked.connect(lambda: self._area.peek(self, hold=HOLD_DELAY))
-        self.grip.hide()
 
     # ── Its panels ───────────────────────────────────────────────────────
 
@@ -483,44 +457,20 @@ class PanelGroup(QWidget):
         return self._mode
 
     def set_mode(self, mode: str) -> None:
-        """Show the title as a row above the panel, over its top while the
-        pointer is at its edge, or not at all."""
+        """Show the title as a row above the panel (ROW), or not at all:
+        the panel's own header has its buttons (OWN), or it is alone in the
+        tab (NONE)."""
         if mode != self._mode:
             if self._mode == ROW:
                 self._layout.removeWidget(self.strip)
             self._mode = mode
-            self.strip.overlay = mode == OVERLAY
             if mode == ROW:
                 self._layout.insertWidget(0, self.strip)
                 self.strip.show()
             else:
-                self.strip.setVisible(mode == OVERLAY and self.peeked)
-            self._place_overlay()
+                self.strip.hide()
         self.bar.setTabsClosable(len(self._keys) > 1)
-        self.grip.setVisible(mode == OVERLAY and not self.peeked)
         self.update_buttons()
-
-    def set_peeked(self, peeked: bool) -> None:
-        self.peeked = peeked
-        if self._mode == OVERLAY:
-            self.strip.setVisible(peeked)
-            self.grip.setVisible(not peeked)
-            if peeked:
-                self._place_overlay()
-                self.strip.raise_()
-
-    def _place_overlay(self) -> None:
-        if self._mode == OVERLAY:
-            # Over the top of the panel, inside the card: over its header band.
-            self.strip.setGeometry(CARD_INSET, CARD_INSET,
-                                   max(self.width() - 2 * CARD_INSET, 0), TAB_HEIGHT)
-            self.strip.raise_()
-        self.grip.move((self.width() - self.grip.width()) // 2, 0)
-        self.grip.raise_()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._place_overlay()
 
     def outline_color(self) -> QColor:
         return card_outline_color(self)
@@ -594,7 +544,6 @@ class PanelArea(QWidget):
         super().__init__(parent)
         self._panels: dict[str, _Panel] = {}
         self._closed: list[str] = []        # the last closed, last
-        self._titles_shown = False
         self._maximised: str | None = None
         self._hidden: list[QWidget] = []
         self._saved_sizes: dict[QSplitter, list[int]] = {}
@@ -614,15 +563,6 @@ class PanelArea(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._root)
 
-        # The pointer is followed while a title can be shown at an edge.
-        self._peek_group: PanelGroup | None = None
-        self._candidate: PanelGroup | None = None
-        self._candidate_since = 0.0
-        self._left_at: float | None = None
-        self._hold_until = 0.0
-        self._timer = QTimer(self)
-        self._timer.setInterval(_POLL_MS)
-        self._timer.timeout.connect(lambda: self.follow_pointer(QCursor.pos(), time.monotonic()))
 
     # ── Panels ───────────────────────────────────────────────────────────
 
@@ -632,15 +572,19 @@ class PanelArea(QWidget):
             rename: Callable[[], None] | None = None,
             settings: Callable[[QWidget], None] | None = None,
             settings_button: QWidget | None = None,
-            delete: Callable[[], None] | None = None) -> None:
+            delete: Callable[[], None] | None = None,
+            header: QWidget | None = None) -> None:
         """Make a panel of widget, closed until open_panel() unless it is the first.
         home says where it opens; a restored layout's place wins. rename, if
         given, renames it: offered in its menu and by a double-click on its
         name (edit_title() edits it in place). settings, if given, opens its
         settings under a gear in its title, just left of the title's other
-        buttons; settings_button is its own gear, at the same place in its own
-        row, shown while its title is not. delete, if given, deletes it for
-        good, offered in its menu below Close."""
+        buttons; settings_button is its own gear, in its own header, shown
+        while its title is not. delete, if given, deletes it for good,
+        offered in its menu below Close. header, if given, is the panel's own
+        header, laid out in a row: its buttons are put at the row's right end,
+        and a right-click on it opens its menu. A panel without one shows its
+        title row wherever it is not alone in the tab."""
         panel = _Panel(key, title, widget, closable, floatable,
                        dict(self._layout_homes.pop(key, None) or home or {'edge': 'right'}),
                        name_label, rename=rename, settings=settings,
@@ -651,6 +595,15 @@ class PanelArea(QWidget):
             if rename is not None:
                 name_label.setToolTip('Double-click to rename')
                 name_label.installEventFilter(self)
+        if header is not None and header.layout() is not None:
+            panel.header = header
+            panel.buttons = PanelButtons(self, key)
+            panel.buttons.hide()
+            header.layout().addWidget(panel.buttons, 0, Qt.AlignmentFlag.AlignVCenter)
+            if header.contextMenuPolicy() == Qt.ContextMenuPolicy.DefaultContextMenu:
+                header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                header.customContextMenuRequested.connect(
+                    lambda pos: self.show_panel_menu(key, header.mapToGlobal(pos)))
         widget.setParent(self)
         widget.hide()
         if not self._groups():
@@ -668,6 +621,9 @@ class PanelArea(QWidget):
         if key in self._closed:
             self._closed.remove(key)
         del self._panels[key]
+        if panel.buttons is not None:
+            panel.buttons.setParent(None)
+            panel.buttons.deleteLater()
         panel.widget.setParent(None)
         self._refresh()
         return panel.widget
@@ -717,11 +673,7 @@ class PanelArea(QWidget):
             parent, rect = label, label.rect()
         else:
             group = self._group_of(key) or (panel.window.group if panel.window else None)
-            if group is None:
-                return
-            if group.mode() == OVERLAY:
-                self.peek(group, hold=math.inf)    # the tab is where the name is
-            if not group.strip.isVisible():
+            if group is None or not group.strip.isVisible():
                 return
             bar = group.bar
             parent, rect = bar, bar.tabRect(group.keys().index(key))
@@ -735,7 +687,6 @@ class PanelArea(QWidget):
             name = ' '.join(editor.text().split())[:max_length]
             editor.hide()
             editor.deleteLater()
-            self._hold_until = 0.0
             if keep and name and name != panel.title and key in self._panels:
                 self.set_title(key, name)
                 self.panelRenamed.emit(key, name)
@@ -887,8 +838,9 @@ class PanelArea(QWidget):
                 self._closed.remove(key)
         window = PanelWindow(self, key)
         window.group.add(key, panel.widget, panel.title)
-        # Its title row holds Dock back and ✕, always in view.
-        window.group.set_mode(ROW)
+        # Its own header holds Dock back and ✕, the window's caption names
+        # it; without a header of its own, its title row does both.
+        window.group.set_mode(OWN if panel.buttons is not None else ROW)
         window.setWindowTitle(self.window_title(panel.title))
         panel.window = window
         window.setGeometry(rect or panel.window_rect or self._new_window_rect(size))
@@ -896,6 +848,15 @@ class PanelArea(QWidget):
         window.raise_()
         self._refresh()
         self.panelsChanged.emit()
+
+    def move_panel(self, key: str) -> None:
+        """Undock a panel into a window of its own, or dock it back."""
+        panel = self._panels.get(key)
+        if panel is not None:
+            if panel.window is not None:
+                self.dock(key)
+            else:
+                self.float_panel(key)
 
     def dock(self, key: str) -> None:
         """Put a panel in its own window back where it came from."""
@@ -932,73 +893,6 @@ class PanelArea(QWidget):
             rect.moveTop(max(room.top(), min(rect.top(), room.bottom() - rect.height())))
         return rect
 
-    # ── Titles ───────────────────────────────────────────────────────────
-
-    def set_titles_shown(self, shown: bool) -> None:
-        """Every title in view, or each shown only at its panel's edge."""
-        self._titles_shown = bool(shown)
-        self._refresh()
-
-    def titles_shown(self) -> bool:
-        return self._titles_shown
-
-    def peek(self, group: PanelGroup | None, hold: float = 0.0) -> None:
-        """Show a title at its panel's top edge; with hold, for that long."""
-        self._set_peek(group)
-        self._hold_until = time.monotonic() + hold if group is not None else 0.0
-
-    def peek_key(self, key: str, hold: float = HOLD_DELAY) -> None:
-        group = self._group_of(key)
-        if group is not None and group.mode() == OVERLAY:
-            self.peek(group, hold)
-
-    def peeked(self) -> PanelGroup | None:
-        return self._peek_group
-
-    def follow_pointer(self, position: QPoint, now: float) -> None:
-        """Show a title after the pointer rests PEEK_DELAY at its panel's top
-        edge, and fold it FOLD_DELAY after the pointer leaves edge and title."""
-        if QApplication.activePopupWidget() is not None:
-            return                     # a menu from the title is open
-        hit = None
-        for group in self._groups():
-            if group.mode() != OVERLAY or not group.isVisible():
-                continue
-            top_left = group.mapToGlobal(QPoint(0, 0))
-            below = TAB_HEIGHT if group is self._peek_group else EDGE_BELOW
-            if (top_left.x() <= position.x() < top_left.x() + group.width()
-                    and top_left.y() - EDGE_ABOVE <= position.y() < top_left.y() + below):
-                hit = group
-                break
-        if hit is not None and hit is self._peek_group:
-            self._left_at = None
-            self._candidate = None
-            return
-        if hit is None:
-            self._candidate = None
-        elif hit is not self._candidate:
-            self._candidate, self._candidate_since = hit, now
-        elif now - self._candidate_since >= PEEK_DELAY - _TOLERANCE:
-            self._candidate = None
-            self._set_peek(hit)
-            return
-        if self._peek_group is not None and now >= self._hold_until:
-            if self._left_at is None:
-                self._left_at = now
-            elif now - self._left_at >= FOLD_DELAY - _TOLERANCE:
-                self._set_peek(None)
-
-    def _set_peek(self, group: PanelGroup | None) -> None:
-        if self._peek_group is not None and self._peek_group is not group:
-            try:
-                self._peek_group.set_peeked(False)
-            except RuntimeError:
-                pass              # gone with a layout change
-        self._peek_group = group
-        self._left_at = None
-        if group is not None:
-            group.set_peeked(True)
-
     # ── Menu ─────────────────────────────────────────────────────────────
 
     def panel_menu(self, key: str | None) -> QMenu:
@@ -1029,11 +923,9 @@ class PanelArea(QWidget):
         if key is None:
             return
         menu = self.panel_menu(key)
-        hold, self._hold_until = self._hold_until, math.inf
         try:
             menu.exec(at)
         finally:
-            self._hold_until = hold
             menu.deleteLater()
 
     # ── The keyboard ─────────────────────────────────────────────────────
@@ -1368,10 +1260,6 @@ class PanelArea(QWidget):
 
     def _remove_group(self, group: PanelGroup) -> None:
         self._given.clear()
-        if self._peek_group is group:
-            self._peek_group = None
-        if self._candidate is group:
-            self._candidate = None
         parent = group.parentWidget()
         group.hide()
         group.setParent(None)
@@ -1427,42 +1315,26 @@ class PanelArea(QWidget):
         groups = self._groups()
         alone = len(groups) == 1 and len(groups[0].keys()) == 1
         for group in groups:
-            if self._maximised is not None and self._maximised in group.keys():
-                mode = ROW
-            elif alone:
+            keys = group.keys()
+            if alone:
                 mode = NONE            # the tab looks as it did before panels
-            elif len(group.keys()) > 1 or self._titles_shown:
-                mode = ROW
+            elif len(keys) == 1 and self._panels[keys[0]].buttons is not None:
+                mode = OWN             # maximised too: its header has Restore
             else:
-                mode = OVERLAY
+                mode = ROW
             group.set_mode(mode)
-        if self._peek_group is not None and (self._peek_group not in groups
-                                             or self._peek_group.mode() != OVERLAY):
-            self._peek_group = None
         for key, panel in self._panels.items():
-            group = self._group_of(key)
-            # Where its title row shows, the title names it and has its gear.
-            own_row = group is not None and group.mode() != ROW
+            group = self._group_of(key) or (panel.window.group if panel.window else None)
+            mode = group.mode() if group is not None else None
+            # Where its title row shows, the title names it and has its
+            # gear and buttons; elsewhere its own header does.
+            own_row = mode is not None and mode != ROW
             for widget in (panel.name_label, panel.settings_button):
                 if widget is not None:
                     widget.setVisible(own_row)
-        self._watch_pointer()
-
-    def _watch_pointer(self) -> None:
-        wanted = self.isVisible() and any(group.mode() == OVERLAY for group in self._groups())
-        if wanted and not self._timer.isActive():
-            self._timer.start()
-        elif not wanted and self._timer.isActive():
-            self._timer.stop()
-            self._set_peek(None)
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._watch_pointer()
-
-    def hideEvent(self, event) -> None:
-        super().hideEvent(event)
-        self._watch_pointer()
+            if panel.buttons is not None:
+                panel.buttons.show_for(panel, self._maximised == key)
+                panel.buttons.setVisible(mode == OWN)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.PaletteChange:

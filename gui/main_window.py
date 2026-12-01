@@ -454,12 +454,7 @@ class MainWindow(QMainWindow):
         panel.markersChanged.connect(lambda p=panel: self._share_markers(p))
         panel.clearRequested.connect(self.clear_plot)
         panel.cursor1Moved.connect(lambda x, p=panel: self._forward_cursor1(p, x))
-        # Its panels: titles as Display ▸ Show panel titles says, and an own
-        # window named after the tab.
-        if getattr(self, '_panel_titles_shown', None) is None:
-            self._panel_titles_shown = bool(read_setting(
-                self._user_settings_path, 'panel_titles_shown', False))
-        panel.panels.set_titles_shown(self._panel_titles_shown)
+        # Its panels: an own window named after the tab.
         panel.panels.window_title = lambda title, p=panel: self._window_title_for(p, title)
         panel.panelClosedByUser.connect(lambda key, p=panel: self._on_panel_closed(p, key))
         panel.panels.panelsChanged.connect(self._panels_changed)
@@ -1998,13 +1993,6 @@ class MainWindow(QMainWindow):
         hide.setChecked(self.btn_hide_line.isChecked())
         hide.setEnabled(self.btn_hide_line.isEnabled())
         hide.setToolTip('The data points only, once they are shown')
-        menu.addSeparator()
-        titles = menu.addAction('Show panel titles')
-        titles.setCheckable(True)
-        titles.setChecked(bool(self._panel_titles_shown))
-        titles.triggered.connect(self._set_panel_titles_shown)
-        titles.setToolTip("Every panel's title in view. Off: a panel shows its title "
-                          'while the pointer rests on its top edge.')
 
     def _fill_more_menu(self, menu: QMenu) -> None:
         clear = menu.addAction(plot_icon('clear_plot'), 'Clear Plot', self.clear_plot)
@@ -2147,17 +2135,6 @@ class MainWindow(QMainWindow):
             self.btn_zoom_rect.isChecked()
             or self.plot_panel.panels.maximised() is not None)
 
-    def _set_panel_titles_shown(self, shown: bool) -> None:
-        """Display ▸ Show panel titles: every panel's title in view, or each
-        only while the pointer is at its panel's top edge."""
-        self._panel_titles_shown = bool(shown)
-        for panel in self.plot_tabs.panels():
-            panel.panels.set_titles_shown(shown)
-        try:
-            write_setting(self._user_settings_path, 'panel_titles_shown', bool(shown))
-        except OSError as exc:
-            self._log(f'Settings save warning: {exc}')
-
     def _window_title_for(self, panel: PlotPanel, title: str) -> str:
         """A panel's own window names its plot tab too."""
         for each, name in zip(self.plot_tabs.panels(), self.plot_tabs.names()):
@@ -2263,7 +2240,7 @@ class MainWindow(QMainWindow):
             self.plotCursor1Moved.connect(dialog.follow_time)
             self._raw_frame_dialog = dialog
         area.add('trace', dialog, 'CAN Trace', home={'edge': 'bottom', 'share': 0.38},
-                 name_label=dialog.name_label)
+                 name_label=dialog.name_label, header=dialog.header)
         area.open_panel('trace')
         if tab._cursor1_enabled:
             dialog.follow_time(tab.v_line.value())

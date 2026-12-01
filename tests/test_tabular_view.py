@@ -102,6 +102,28 @@ def test_the_union_is_capped_as_export_caps_it(qapp, monkeypatch):
     assert 'first 3' in v.summary.text()
 
 
+def test_its_header_is_a_band_its_summary_one_line_cut_when_narrow(view, qapp):
+    from gui.panel_area import HeaderBand
+    from gui.trace_header import ElidedLabel
+    header = view.header
+    assert isinstance(header, HeaderBand)
+    assert view.name_label.text() == 'Table' and view.name_label.parentWidget() is header
+    assert view.go_to.parentWidget() is header and view.summary.parentWidget() is header
+    assert isinstance(view.summary, ElidedLabel) and not view.summary.wordWrap()
+    view.resize(900, 300)
+    view.show()
+    qapp.processEvents()
+    wide = header.height()
+    assert not view.summary.is_elided()
+    view.resize(170, 300)
+    qapp.processEvents()
+    # Narrow, it is cut with "…" (the whole of it in its tooltip), and the
+    # header grows no taller: it used to wrap into a tall column.
+    assert header.height() == wide
+    assert view.summary.is_elided() and view.summary.shown_text().endswith('…')
+    assert view.summary.text().startswith('  4 rows')
+
+
 # ── In the window ────────────────────────────────────────────────────────
 
 
@@ -147,6 +169,22 @@ def test_the_table_button_puts_the_table_right_of_the_plot(window, qapp):
     qapp.processEvents()
     assert not panel.table_view_active() and not panel.tabular.isVisible()
     assert panel.view_stack.isVisible()
+
+
+def test_beside_the_plot_its_header_names_it_and_has_the_panels_buttons(window, qapp):
+    panel = window.plot_panel
+    window.resize(1400, 800)
+    window.show()
+    window.btn_table.setChecked(True)
+    qapp.processEvents()
+    table = panel.tabular
+    buttons = panel.panels.panel('table').buttons
+    assert table.name_label.isVisible() and table.name_label.text() == 'Table'
+    assert buttons.isVisible() and buttons.parentWidget() is table.header
+    assert buttons.geometry().right() == table.header.width() - 1
+    buttons.close_button.click()
+    qapp.processEvents()
+    assert not panel.table_view_active() and not table.isVisible()
 
 
 def test_the_table_keeps_the_width_it_was_dragged_to(window, qapp):

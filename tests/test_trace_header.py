@@ -269,6 +269,21 @@ def _shown(dialog):
     return {name for name in widgets if not getattr(dialog, name).isHidden()}
 
 
+def _laid_out(dialog) -> bool:
+    """The header row's shown widgets, left to right, each at least its
+    least width, none over another, the last inside the header: as laid out,
+    not only as the layout's sums say."""
+    from gui.raw_frame_dialog import _least_width
+    row = dialog._header_row
+    shown = (row.itemAt(index).widget() for index in range(row.count()))
+    right = -1
+    for widget in (w for w in shown if w is not None and not w.isHidden()):
+        if widget.x() <= right or widget.width() < _least_width(widget):
+            return False
+        right = widget.geometry().right()
+    return right < dialog.header.width()
+
+
 @pytest.mark.parametrize('filtered', [False, True])
 def test_the_header_row_folds_as_room_runs_out_and_never_clips(trace, qapp, filtered):
     if filtered:                                    # "Filter (1) ▾", in bold: wider
@@ -296,6 +311,7 @@ def test_the_header_row_folds_as_room_runs_out_and_never_clips(trace, qapp, filt
         assert _shown(trace) == expected[fold], (width, fold)
         # What is shown fits: the layout's least width is the header's.
         assert row.minimumSize().width() <= trace.header.width(), (width, fold)
+        assert _laid_out(trace), (width, fold)
         # And nothing is folded that the room would hold, with a search box
         # of a useful width.
         if fold:
@@ -327,6 +343,83 @@ def test_the_name_in_the_row_counts(trace, qapp):
     trace.name_label.show()
     qapp.processEvents()
     assert trace.header.minimumWidth() > least
+
+
+def test_what_another_puts_in_the_row_counts_and_is_never_folded(trace, qapp):
+    """The panel's maximise, undock and close, put at the row's right end
+    by the panel area: the row makes room for them at every fold."""
+    from PySide6.QtWidgets import QWidget
+    from gui.raw_frame_dialog import _HEADER_SPACING
+    _width(trace, qapp, 900)
+    least = trace.header.minimumWidth()
+    extra = QWidget()
+    extra.setFixedSize(64, 20)
+    trace._header_row.addWidget(extra)
+    qapp.processEvents()
+    assert trace.header_extras() == [extra]
+    assert trace.header.minimumWidth() == least + _HEADER_SPACING + 64
+    folds = set()
+    for width in range(trace.minimumSizeHint().width(), 1000, 23):
+        _width(trace, qapp, width)
+        folds.add(trace.header_fold())
+        assert not extra.isHidden()
+        assert trace._header_row.minimumSize().width() <= trace.header.width(), width
+        assert _laid_out(trace), width
+    assert folds == {0, 1, 2, 3, 4}
+    extra.hide()                                    # its title row has them instead
+    qapp.processEvents()
+    assert trace.header_extras() == [] and trace.header.minimumWidth() == least
+
+
+def test_a_widget_in_the_row_that_grows_makes_the_row_refold(trace, qapp):
+    """The panel's buttons stay shown while one of them comes or goes:
+    docked back from its own window, Maximise comes back."""
+    from PySide6.QtWidgets import QHBoxLayout, QWidget
+    from gui.raw_frame_dialog import _HEADER_SPACING
+    _width(trace, qapp, 900)
+    least = trace.header.minimumWidth()
+    extra = QWidget()
+    row = QHBoxLayout(extra)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(0)
+    one, two = QWidget(), QWidget()
+    for part in (one, two):
+        part.setFixedSize(20, 20)
+        row.addWidget(part)
+    two.hide()
+    trace._header_row.addWidget(extra)
+    qapp.processEvents()
+    assert trace.header.minimumWidth() == least + _HEADER_SPACING + 20
+    two.show()
+    qapp.processEvents()
+    assert trace.header.minimumWidth() == least + _HEADER_SPACING + 40
+    _width(trace, qapp, trace.minimumSizeHint().width())
+    assert _laid_out(trace)
+
+
+def test_a_widget_in_the_row_refolds_it_when_shown_or_hidden_not_resized(trace, qapp,
+                                                                         monkeypatch):
+    """The row's layout resizes the widgets in it; a fold then, inside that
+    pass, came too late for it: on Windows the Trace in its own window was
+    left laid out as before the fold, its name under the search box and its
+    close cut off."""
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QResizeEvent
+    from PySide6.QtWidgets import QApplication, QWidget
+    extra = QWidget()
+    extra.setFixedSize(40, 20)
+    trace._header_row.addWidget(extra)
+    qapp.processEvents()
+    folds = []
+    monkeypatch.setattr(trace, '_fold_header', lambda: folds.append(1))
+    for widget in (extra, trace.name_label):
+        QApplication.sendEvent(widget, QResizeEvent(QSize(50, 20), QSize(40, 20)))
+    assert folds == []
+    extra.hide()
+    trace.name_label.show()
+    assert len(folds) == 2
+    QApplication.sendEvent(trace.header, QResizeEvent(QSize(500, 30), QSize(600, 30)))
+    assert len(folds) == 3                          # the header's own: yes
 
 
 def _more(dialog):
@@ -451,6 +544,11 @@ def test_a_view_beside_the_trace_can_be_widened_over_it(window, qapp, kind):
     assert left < status.fontMetrics().horizontalAdvance(status.text()) / 2
     assert trace.width() <= left
     assert trace._header_row.minimumSize().width() <= trace.header.width()
+    # Its panel's maximise, undock and close stay, whole, at the row's end.
+    buttons = panel.panels.panel('trace').buttons
+    assert buttons.isVisible() and buttons.parentWidget() is trace.header
+    assert buttons.geometry().right() == trace.header.width() - 1
+    assert _laid_out(trace)
 
 
 def test_the_trace_in_its_own_window_can_be_made_as_narrow(window, qapp):
@@ -466,3 +564,7 @@ def test_the_trace_in_its_own_window_can_be_made_as_narrow(window, qapp):
     assert own.width() < status.fontMetrics().horizontalAdvance(status.text()) / 2
     assert trace.header_fold() == 4
     assert trace._header_row.minimumSize().width() <= trace.header.width()
+    buttons = area.panel('trace').buttons           # Dock back and close
+    assert buttons.isVisible() and buttons.geometry().right() == trace.header.width() - 1
+    # Laid out as folded, name and all, not left as before the fold.
+    assert trace.name_label.isVisible() and _laid_out(trace)
