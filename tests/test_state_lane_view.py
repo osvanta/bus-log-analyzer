@@ -32,7 +32,8 @@ def _series(name, vs, labels=None, unit=''):
 
 
 @pytest.fixture()
-def window(qapp, monkeypatch, tmp_path):
+def bare_window(qapp, monkeypatch, tmp_path):
+    """The window with nothing plotted yet."""
     from PySide6.QtWidgets import QMessageBox
     from gui.main_window import MainWindow
 
@@ -42,15 +43,20 @@ def window(qapp, monkeypatch, tmp_path):
     w = MainWindow('Osvanta Bus Log Analyzer', '00.00.99')
     w.resize(1500, 850)
     w.show()
-    panel = w.plot_panel
+    yield w
+    w.close()
+    qapp.processEvents()
+
+
+@pytest.fixture()
+def window(bare_window):
+    panel = bare_window.plot_panel
     panel.add_series('Speed', _series('Speed', SPEED_V, unit='rpm'))
     panel.add_series('Gear', _series('Gear', GEAR_V, GEAR))
     panel.add_series('Brake', _series('Brake', BRAKE_V))
     panel.add_series('Torque', _series('Torque', SPEED_V / 100, unit='Nm'))
-    w.btn_cursor1.setChecked(True)
-    yield w
-    w.close()
-    qapp.processEvents()
+    bare_window.btn_cursor1.setChecked(True)
+    return bare_window
 
 
 def _settle(qapp, rounds=15):
@@ -103,6 +109,81 @@ def test_a_plot_without_lanes_lays_out_as_before_lanes_came_and_went(window, qap
     assert heights[0] == heights[1] == heights[2]
     assert heights[3] <= heights[0]
     assert all(plot.preferredHeight() < 1000 for plot in panel._stacked_plots)
+
+
+FAULT = {0: 'None', 1: 'CellOverTemp', 2: 'CellOverTempCritical'}
+FAULT_V = np.select([T < 340, T < 360], [0, 1], 2).astype(float)
+TEMPS = ('Mod0_T2', 'Mod1_T2', 'Mod2_T1')
+
+
+def _temperature(n, name):
+    return _series(name, 24.0 + n + 10 * np.sin(T / 30), unit='degC')
+
+
+def _rows_fill_the_plot(panel, qapp):
+    """Assert the curve rows are full height and the rows fill the plot
+    area, as they are once the window is resized."""
+    from gui.state_lane import LANE_HEIGHT
+    heights = [plot.vb.height() for plot in panel._stacked_plots]
+    curves = [h for h, lane in zip(heights, panel._stacked_lane_rows) if lane is None]
+    lanes = [h for h, lane in zip(heights, panel._stacked_lane_rows) if lane is not None]
+    assert lanes and all(h == pytest.approx(LANE_HEIGHT, abs=1) for h in lanes)
+    assert curves and min(curves) > 4 * LANE_HEIGHT, heights
+    assert min(curves) == pytest.approx(max(curves), rel=0.05)
+    assert panel.glw.ci.geometry().height() == pytest.approx(panel.glw.height(), abs=2)
+
+
+@pytest.mark.parametrize('mode', ['stacked', 'multistack'])
+def test_curves_plotted_after_a_lane_get_full_rows_without_a_resize(bare_window, qapp, mode):
+    # Owner's report 2026-11-30: a fault code plotted first, then three
+    # temperatures; each temperature came out a few pixels high under the
+    # lane until the window was resized.
+    bare_window._set_plot_type(mode)
+    _settle(qapp)
+    panel = bare_window.plot_panel
+    panel.add_series('FaultCode', _series('FaultCode', FAULT_V, FAULT))
+    _settle(qapp)
+    for n, name in enumerate(TEMPS):
+        panel.add_series(name, _temperature(n, name))
+        _settle(qapp)
+    assert panel._stacked_lane_rows == ['FaultCode', None, None, None]
+    _rows_fill_the_plot(panel, qapp)
+
+
+@pytest.mark.parametrize('mode', ['stacked', 'multistack'])
+def test_curves_shown_again_after_only_lanes_were_get_full_rows(window, qapp, mode):
+    # The same, reached by hiding every curve and showing them again.
+    panel = _mode(window, qapp, mode)
+    for key in ('Speed', 'Torque'):
+        panel._items[key].visible = False
+    panel._rebuild_curves(preserve_selection=False)
+    _settle(qapp)
+    assert all(lane is not None for lane in panel._stacked_lane_rows)
+    for key in ('Speed', 'Torque'):
+        panel._items[key].visible = True
+    panel._rebuild_curves(preserve_selection=False)
+    _settle(qapp)
+    _rows_fill_the_plot(panel, qapp)
+
+
+@pytest.mark.parametrize('mode', ['normal', 'multi_axis'])
+def test_curves_plotted_after_a_lane_fill_the_plot_above_its_strip(bare_window, qapp, mode):
+    # Here the lanes have a strip of their own under the plot, so the order
+    # never mattered; kept so that it stays that way.
+    from gui.state_lane import LANE_HEIGHT
+    bare_window._set_plot_type(mode)
+    _settle(qapp)
+    panel = bare_window.plot_panel
+    panel.add_series('FaultCode', _series('FaultCode', FAULT_V, FAULT))
+    _settle(qapp)
+    for n, name in enumerate(TEMPS):
+        panel.add_series(name, _temperature(n, name))
+        _settle(qapp)
+    assert [plot.vb.height() for plot in panel._strip_plots] == [
+        pytest.approx(LANE_HEIGHT, abs=1)]
+    # The strip is as tall as its lane and the time axis; the curves get the rest.
+    assert panel.plot.plotItem.vb.height() > 4 * panel.lane_strip.height()
+    assert panel.plot.plotItem.geometry().height() == pytest.approx(panel.plot.height(), abs=2)
 
 
 def test_in_multistack_a_stacks_lanes_sit_under_its_curves_in_one_section(window, qapp):

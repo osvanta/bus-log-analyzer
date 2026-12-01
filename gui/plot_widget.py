@@ -2983,10 +2983,16 @@ class PlotPanel(QWidget):
         A new row's axes get their size inside the row's own layout, which
         Qt otherwise runs only after the rows have been drawn once. Drawn at
         the old size, every row was drawn again.
+
+        The rows also get the whole view again. Rows of lanes only are no
+        taller than the lanes, and Qt shrinks the rows' layout to that; it
+        grows it back only when the view is resized, so curve rows added
+        after them shared the lanes' few pixels.
         """
         self._fix_lane_heights(self.glw, self._stacked_plots, self._stacked_lane_rows)
         for plot in self._stacked_plots:
             plot.layout.activate()
+        self.glw.ci.setGeometry(QRectF(0.0, 0.0, self.glw.width(), self.glw.height()))
         self.glw.ci.layout.activate()
 
     # ── State lanes ──────────────────────────────────────────────────────
