@@ -1085,6 +1085,23 @@ def _display_far_out(item, display):
         opts['autoDownsample'], opts['downsample'] = auto, step
 
 
+def _has_finite_point(item, shown) -> bool:
+    """Whether *shown*, a display dataset of *item*, has a point with a
+    finite time and value; True when it has no points at all, which pyqtgraph
+    draws safely. Checked once per dataset, since it is asked for often."""
+    if shown.xAllFinite and shown.yAllFinite:
+        return True
+    x, y = shown.x, shown.y
+    if x is None or y is None or len(x) == 0 or len(y) == 0:
+        return True
+    cached = getattr(item, '_finite_shown', None)
+    if cached is None or cached[0] is not shown:
+        n = min(len(x), len(y))
+        cached = (shown, bool(np.any(np.isfinite(x[:n]) & np.isfinite(y[:n]))))
+        item._finite_shown = cached
+    return cached[1]
+
+
 def _hook_display_dataset(curve: pg.PlotDataItem) -> None:
     """
     Wrap *curve*'s display step: trust what this panel checked of the data,
@@ -1134,6 +1151,13 @@ def _hook_display_dataset(curve: pg.PlotDataItem) -> None:
             # hold ("Maximum allowed dimension exceeded"). The whole curve
             # is then a pixel or two wide: drawn from a fixed step instead.
             shown = _display_far_out(item, display)
+        if shown is not None and not _has_finite_point(item, shown):
+            # Nothing finite to draw in this view. pyqtgraph's line drawing
+            # then has no finite point to fill the gaps of a connect mask
+            # from, and wrote past its buffer: an access violation that ended
+            # the application (a signal of 20,000 samples, all NaN; release
+            # test, December 2026). None hides the curve until there is one.
+            return None
         if (
             shown is None or not getattr(item, '_step_lines', False)
             or len(shown.x) > _STEP_MAX_POINTS

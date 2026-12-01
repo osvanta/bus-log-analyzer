@@ -540,3 +540,37 @@ def test_a_frame_longer_than_can_fd_allows_is_cut_when_converted(tmp_path):
 
     read = list(can.MF4Reader(str(tmp_path / 'out.mf4')))
     assert [bytes(frame.data) for frame in read] == [bytes(range(64))] * 3
+
+
+def test_a_signal_with_no_finite_value_draws_without_crashing(qapp, raised):
+    # pyqtgraph wrote past its line buffer for a curve with gaps and not one
+    # finite point to draw, and Windows ended the application (the release
+    # test of December 2026, on a 200,000-sample signal of NaN).
+    from gui.plot_widget import PlotPanel
+    t = np.arange(40_000) * 0.001
+    half = np.where(t < 20.0, np.sin(t), np.nan)
+    panel = PlotPanel()
+    panel.resize(900, 500)
+    panel.show()
+    panel.add_series('AllNan', _series('AllNan', t, np.full(t.size, np.nan)))
+    panel.add_series('AllInf', _series('AllInf', t, np.full(t.size, np.inf)))
+    panel.add_series('HalfNan', _series('HalfNan', t, half))
+    try:
+        for step in (True, False):
+            panel.set_step_lines(step)
+            panel.fit_to_window()
+            qapp.processEvents()
+            panel.grab()
+            panel.show_time_range(25.0, 35.0)     # only the NaN half of HalfNan
+            qapp.processEvents()
+            panel.grab()
+        assert raised == []
+        # Zoomed back, the finite half is drawn again.
+        panel.show_time_range(0.0, 15.0)
+        qapp.processEvents()
+        panel.grab()
+        assert panel._items['HalfNan'].curve.curve.isVisible()
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
