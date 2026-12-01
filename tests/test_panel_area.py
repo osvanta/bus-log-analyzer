@@ -10,9 +10,10 @@ together, maximised and restored, closed and opened again where they were,
 moved into windows of their own and docked back, and described for a
 configuration and restored from it.
 
-A panel's title shows as a row only where panels share a place, or on
-request; a panel alone in its place shows it while the pointer rests on its
-top edge; a panel alone in the tab shows none.
+A panel's title shows as a row where panels share a place, or where a
+panel has no header of its own; a panel alone in its place has its maximise,
+undock and close at its own header's right end; a panel alone in the tab
+shows neither.
 
 Requires a Qt platform plugin; skipped (not failed) if none is available.
 """
@@ -49,6 +50,33 @@ def _panel(area, key, **kwargs):
     return widget
 
 
+def _headed(area, key, title=None, gear=False, **kwargs):
+    """A panel with a header of its own, its name in it (and its gear), as
+    the views have: its host, its header and its name label."""
+    from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
+    from gui.panel_area import HeaderBand
+
+    host = QWidget()
+    header = HeaderBand(host)
+    name = QLabel(header)
+    row = QHBoxLayout(header)
+    row.setContentsMargins(4, 0, 0, 0)
+    row.setSpacing(2)
+    row.addWidget(name)
+    row.addStretch(1)
+    if gear:
+        kwargs['settings_button'] = QLabel('gear', header)
+        row.addWidget(kwargs['settings_button'])
+    column = QVBoxLayout(host)
+    column.setContentsMargins(0, 0, 0, 0)
+    column.addWidget(header)
+    body = QLabel(key)
+    body.setMinimumSize(40, 30)
+    column.addWidget(body, 1)
+    area.add(key, host, title or key.title(), name_label=name, header=header, **kwargs)
+    return host, header, name
+
+
 def _place(area, key):
     return area._group_of(key)
 
@@ -69,12 +97,12 @@ def _settle(qapp):
 def test_the_first_panel_opens_alone_and_shows_no_title(area, qapp):
     from gui.panel_area import NONE
 
-    plot = _panel(area, 'plot', closable=False, floatable=False)
+    plot, _header, _name = _headed(area, 'plot', closable=False, floatable=False)
     _settle(qapp)
     assert area.is_open('plot') and plot.isVisible()
     assert _place(area, 'plot').mode() == NONE
     assert not _place(area, 'plot').strip.isVisible()
-    assert not _place(area, 'plot').grip.isVisible()
+    assert area.panel('plot').buttons.isHidden()        # nothing to fill or leave
 
 
 def test_later_panels_wait_closed_until_opened(area, qapp):
@@ -127,143 +155,146 @@ def test_a_panel_opens_as_a_tab_beside_another(area, qapp):
     assert [place.bar.tabText(i) for i in range(place.bar.count())] == ['Table', 'Trace']
 
 
-# ── Titles ───────────────────────────────────────────────────────────────
+# ── Titles and buttons ───────────────────────────────────────────────
 
 
-def test_a_panel_alone_in_its_place_folds_its_title_away(area, qapp):
-    from gui.panel_area import OVERLAY
+def _shown_kinds(buttons):
+    return [button.kind for button in (buttons.max_button, buttons.window_button,
+                                       buttons.close_button) if button.isVisible()]
 
-    _panel(area, 'plot', closable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+
+def test_a_panel_alone_in_its_place_has_its_buttons_in_its_own_header(area, qapp):
+    from gui.panel_area import OWN
+
+    _headed(area, 'plot', closable=False, floatable=False)
+    _host, header, name = _headed(area, 'xy', 'XY plot', home={'beside': 'plot', 'side': 'right'})
     area.open_panel('xy')
     _settle(qapp)
     for key in ('plot', 'xy'):
         place = _place(area, key)
-        assert place.mode() == OVERLAY
-        assert not place.strip.isVisible()          # no room taken
-        assert place.grip.isVisible()               # but a mark on the top edge
-        assert place.stack.geometry().top() == CARD_INSET     # only its card's edge above
+        assert place.mode() == OWN
+        assert not place.strip.isVisible()                  # no title row: no room taken
+        assert place.stack.geometry().top() == CARD_INSET   # only its card's edge above
+    buttons = area.panel('xy').buttons
+    assert buttons.isVisible() and buttons.parentWidget() is header
+    # At its header's right end, after its name, which names it there.
+    assert buttons.geometry().right() == header.width() - 1
+    assert buttons.x() > name.geometry().right()
+    assert name.isVisible() and name.text() == 'XY plot'
+    assert _shown_kinds(buttons) == ['maximise', 'undock', 'close']
+    assert buttons.close_button.toolTip().startswith('Close this panel')
+    # The time plot can only fill the tab.
+    assert _shown_kinds(area.panel('plot').buttons) == ['maximise']
 
 
-def test_show_titles_keeps_every_title_in_view_but_a_lone_panels(area, qapp):
-    from gui.panel_area import NONE, ROW
-
-    _panel(area, 'plot', closable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
-    area.set_titles_shown(True)
-    _settle(qapp)
-    assert _place(area, 'plot').mode() == NONE          # a tab with its plot alone
+def test_its_buttons_maximise_undock_and_close_it(area, qapp):
+    _headed(area, 'plot', closable=False, floatable=False)
+    _headed(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+    closed = []
+    area.panelClosed.connect(closed.append)
     area.open_panel('xy')
     _settle(qapp)
-    for key in ('plot', 'xy'):
-        assert _place(area, key).mode() == ROW
-        assert _place(area, key).strip.isVisible()
-        assert _place(area, key).stack.geometry().top() > 0
+    buttons = area.panel('xy').buttons
+    assert buttons.max_button.toolTip().startswith('Maximise')
+    buttons.max_button.click()
+    _settle(qapp)
+    assert area.maximised() == 'xy' and buttons.max_button.kind == 'restore'
+    assert buttons.max_button.toolTip().startswith('Restore')
+    assert buttons.isVisible() and not _place(area, 'xy').strip.isVisible()
+    buttons.max_button.click()
+    _settle(qapp)
+    assert area.maximised() is None and buttons.max_button.kind == 'maximise'
+    buttons.window_button.click()
+    _settle(qapp)
+    assert area.is_floating('xy')
+    buttons.window_button.click()                       # Dock back, in its window
+    _settle(qapp)
+    assert not area.is_floating('xy') and area.is_open('xy')
+    buttons.close_button.click()
+    _settle(qapp)
+    assert closed == ['xy'] and not area.is_open('xy')
 
 
-def _edge_of(area, key, below=1):
-    return _place(area, key).mapToGlobal(QPoint(20, below))
+def test_a_right_click_on_its_header_opens_its_menu(area, qapp, monkeypatch):
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication
+
+    _headed(area, 'plot', closable=False, floatable=False)
+    _host, header, name = _headed(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+    area.open_panel('xy')
+    _settle(qapp)
+    asked = []
+    monkeypatch.setattr(area, 'show_panel_menu', lambda key, at: asked.append((key, at)))
+    buttons = area.panel('xy').buttons
+    # On the header, on its name (which passes it on) and on the buttons.
+    for widget in (header, name, buttons):
+        at = QPoint(3, 3)
+        QApplication.sendEvent(widget, QContextMenuEvent(QContextMenuEvent.Reason.Mouse,
+                                                         at, widget.mapToGlobal(at)))
+    assert [key for key, _at in asked] == ['xy', 'xy', 'xy']
+    assert asked[0][1] == header.mapToGlobal(QPoint(3, 3))
 
 
-def test_resting_on_the_top_edge_shows_the_title(area, qapp):
-    from gui.panel_area import FOLD_DELAY, PEEK_DELAY
+def test_a_panel_without_a_header_of_its_own_shows_its_title_row(area, qapp):
+    from gui.panel_area import ROW
 
-    _panel(area, 'plot', closable=False)
+    _headed(area, 'plot', closable=False, floatable=False)
     _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
     area.open_panel('xy')
     _settle(qapp)
-    area._timer.stop()                          # the tests move the pointer
-    place, edge = _place(area, 'xy'), _edge_of(area, 'xy')
-    area.follow_pointer(edge, 10.0)
-    assert not place.strip.isVisible()          # not yet
-    area.follow_pointer(edge, 10.0 + PEEK_DELAY / 2)
-    assert not place.strip.isVisible()          # still resting, not long enough
-    area.follow_pointer(edge, 10.0 + PEEK_DELAY)
-    assert place.strip.isVisible() and area.peeked() is place
-    assert place.strip.geometry().top() == CARD_INSET   # over the panel, not beside it
-    assert not place.grip.isVisible()
-    # On the title itself it stays.
-    on_title = place.mapToGlobal(QPoint(30, 20))
-    area.follow_pointer(on_title, 11.0)
-    area.follow_pointer(on_title, 12.0)
-    assert place.strip.isVisible()
-    # It folds a while after the pointer leaves.
-    away = place.mapToGlobal(QPoint(30, 200))
-    area.follow_pointer(away, 13.0)
-    assert place.strip.isVisible()
-    area.follow_pointer(away, 13.0 + FOLD_DELAY)
-    assert not place.strip.isVisible() and area.peeked() is None
-
-
-def test_passing_over_the_edge_does_not_show_the_title(area, qapp):
-    _panel(area, 'plot', closable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
-    area.open_panel('xy')
-    _settle(qapp)
-    area._timer.stop()
     place = _place(area, 'xy')
-    area.follow_pointer(_edge_of(area, 'xy'), 5.0)
-    area.follow_pointer(place.mapToGlobal(QPoint(30, 100)), 5.05)   # on, into the panel
-    area.follow_pointer(place.mapToGlobal(QPoint(30, 100)), 6.0)
-    assert not place.strip.isVisible()
+    assert place.mode() == ROW and place.strip.isVisible()
+    assert place.max_button.isVisible() and place.close_button.isVisible()
+    assert place.stack.geometry().top() > CARD_INSET
+    assert area.panel('xy').buttons is None
 
 
-def test_the_rows_below_the_edge_do_not_show_the_title(area, qapp):
-    # A panel's own top row (its name, its buttons) is just under the edge:
-    # 12 px down is inside it.
-    _panel(area, 'plot', closable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
-    area.open_panel('xy')
+def test_panels_sharing_a_place_show_their_tabs_not_their_own_buttons(area, qapp):
+    from gui.panel_area import OWN, ROW
+
+    _headed(area, 'plot', closable=False, floatable=False)
+    _host, _header, table_name = _headed(area, 'table', home={'beside': 'plot', 'side': 'right'})
+    _host, _header, trace_name = _headed(area, 'trace', home={'with': 'table'})
+    area.open_panel('table')
+    area.open_panel('trace')
     _settle(qapp)
-    area._timer.stop()
-    inside = _edge_of(area, 'xy', below=12)
-    area.follow_pointer(inside, 1.0)
-    area.follow_pointer(inside, 3.0)
-    assert not _place(area, 'xy').strip.isVisible()
-
-
-def test_a_click_on_the_mark_shows_the_title_for_a_while(area, qapp):
-    from gui.panel_area import HOLD_DELAY
-
-    _panel(area, 'plot', closable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
-    area.open_panel('xy')
+    place = _place(area, 'trace')
+    assert place.mode() == ROW and place.strip.isVisible()
+    for key, name in (('table', table_name), ('trace', trace_name)):
+        assert area.panel(key).buttons.isHidden() and name.isHidden()    # the tabs name them
+    area.close_panel('trace')
     _settle(qapp)
-    area._timer.stop()
-    place = _place(area, 'xy')
-    place.grip.clicked.emit()
-    assert place.strip.isVisible()
-    away = place.mapToGlobal(QPoint(30, 200))
-    import time
-    now = time.monotonic()
-    area.follow_pointer(away, now)
-    area.follow_pointer(away, now + 1.0)
-    assert place.strip.isVisible()               # held, though the pointer is away
-    area.follow_pointer(away, now + HOLD_DELAY + 1.0)
-    area.follow_pointer(away, now + HOLD_DELAY + 2.0)
-    assert not place.strip.isVisible()
+    assert _place(area, 'table').mode() == OWN
+    assert not area.panel('table').buttons.isHidden() and not table_name.isHidden()
 
 
-def test_a_name_label_shows_while_the_title_is_folded(area, qapp):
-    _panel(area, 'plot', closable=False)
-    name = QLabel()
-    widget = QLabel('xy')
-    area.add('xy', widget, 'XY plot', home={'beside': 'plot', 'side': 'right'}, name_label=name)
-    widget.setParent(None)
+def test_a_name_label_names_a_panel_wherever_it_has_no_title_row(area, qapp):
+    _headed(area, 'plot', closable=False, floatable=False)
+    _host, _header, name = _headed(area, 'xy', 'XY plot',
+                                   home={'beside': 'plot', 'side': 'right'})
     assert name.text() == 'XY plot'
     area.open_panel('xy')
     assert not name.isHidden()
-    area.set_titles_shown(True)
-    assert name.isHidden()                       # the title row names it
     area.set_title('xy', 'Load map')
     assert name.text() == 'Load map'
     assert _place(area, 'xy').bar.tabText(0) == 'Load map'
-    area.set_titles_shown(False)
+    # In its own window too: its caption and its header name it.
     area.float_panel('xy')
-    assert name.isHidden()                       # its window's title row names it
-    assert area.panel('xy').window.group.bar.tabText(0) == 'Load map'
+    assert not name.isHidden() and not area.panel('xy').window.group.strip.isVisible()
     area.dock('xy')
     assert not name.isHidden()
+
+
+def test_removing_a_panel_takes_its_buttons_out_of_its_header(area, qapp):
+    _headed(area, 'plot', closable=False, floatable=False)
+    _host, header, _name = _headed(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+    area.open_panel('xy')
+    _settle(qapp)
+    buttons = area.panel('xy').buttons
+    area.remove('xy')
+    _settle(qapp)
+    assert buttons.parentWidget() is None
+    assert header.layout().indexOf(buttons) == -1
 
 
 # ── Close, reopen ────────────────────────────────────────────────────────
@@ -407,13 +438,12 @@ def test_a_panel_moves_into_its_own_window_and_docks_back(area, qapp):
     assert abs(_place(area, 'xy').width() - before) <= 3
 
 
-def test_in_the_tab_its_button_undocks_and_in_its_window_docks_back(area, qapp):
+def test_on_its_title_row_its_button_undocks_and_in_its_window_docks_back(area, qapp):
     from gui.panel_area import ROW
 
     _panel(area, 'plot', closable=False, floatable=False)
-    xy = _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+    xy = _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})   # no header
     area.open_panel('xy')
-    area.set_titles_shown(True)
     _settle(qapp)
     place = _place(area, 'xy')
     assert place.window_button.kind == 'undock' and place.window_button.isVisible()
@@ -433,6 +463,22 @@ def test_in_the_tab_its_button_undocks_and_in_its_window_docks_back(area, qapp):
     _settle(qapp)
     assert not area.is_floating('xy') and area.is_open('xy')
     assert xy.window() is area.window() and not window.isVisible()
+
+
+def test_in_its_own_window_its_header_has_dock_back_and_close(area, qapp):
+    from gui.panel_area import OWN
+
+    _headed(area, 'plot', closable=False, floatable=False)
+    _headed(area, 'xy', home={'beside': 'plot', 'side': 'right'})
+    area.open_panel('xy')
+    area.float_panel('xy')
+    _settle(qapp)
+    window = area.panel('xy').window
+    buttons = area.panel('xy').buttons
+    assert window.group.mode() == OWN and not window.group.strip.isVisible()
+    assert buttons.isVisible() and buttons.window() is window
+    assert _shown_kinds(buttons) == ['dock', 'close']
+    assert buttons.window_button.toolTip().startswith('Dock back')
 
 
 def test_the_cross_in_its_own_window_closes_the_panel(area, qapp):
@@ -489,18 +535,15 @@ def test_a_panel_is_renamed_in_place_on_its_name(area, qapp):
     from PySide6.QtWidgets import QApplication
 
     _panel(area, 'plot', closable=False, floatable=False)
-    name = QLabel()
-    widget = QWidget()
-    from PySide6.QtWidgets import QVBoxLayout
-    QVBoxLayout(widget).addWidget(name)
-    area.add('xy', widget, 'XY plot', home={'beside': 'plot', 'side': 'right'},
-             name_label=name, rename=lambda: area.edit_title('xy', 20))
+    _widget, _header, name = _headed(area, 'xy', 'XY plot',
+                                     home={'beside': 'plot', 'side': 'right'},
+                                     rename=lambda: area.edit_title('xy', 20))
     renamed = []
     area.panelRenamed.connect(lambda key, title: renamed.append((key, title)))
     area.open_panel('xy')
     _settle(qapp)
     assert name.isVisible() and name.toolTip() == 'Double-click to rename'
-    # A double-click on its name, folded title and all.
+    # A double-click on its name.
     press = QMouseEvent(QEvent.Type.MouseButtonDblClick, QPointF(4, 4), QPointF(4, 4),
                         Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
                         Qt.KeyboardModifier.NoModifier)
@@ -517,14 +560,13 @@ def test_a_panel_is_renamed_in_place_on_its_name(area, qapp):
     assert area.title('xy') == 'Load map' and renamed == [('xy', 'Load map')]
 
 
-def test_with_titles_shown_a_panel_is_renamed_on_its_tab(area, qapp):
+def test_on_its_title_row_a_panel_is_renamed_on_its_tab(area, qapp):
     from PySide6.QtCore import Qt
 
     _panel(area, 'plot', closable=False, floatable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'},
+    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'},       # no header
            rename=lambda: area.edit_title('xy'))
     area.open_panel('xy')
-    area.set_titles_shown(True)
     _settle(qapp)
     place = _place(area, 'xy')
     place.bar.tabBarDoubleClicked.emit(0)
@@ -540,8 +582,6 @@ def test_with_titles_shown_a_panel_is_renamed_on_its_tab(area, qapp):
 
 
 def test_a_panels_gear_is_left_of_its_titles_other_buttons(area, qapp):
-    from gui.panel_area import TITLE_BUTTONS_ROOM
-
     _panel(area, 'plot', closable=False, floatable=False)
     host = QWidget()
     gear = QLabel('gear', host)
@@ -551,14 +591,11 @@ def test_a_panels_gear_is_left_of_its_titles_other_buttons(area, qapp):
     _panel(area, 'table', home={'beside': 'plot', 'side': 'bottom'})
     area.open_panel('xy')
     area.open_panel('table')
-    area.set_titles_shown(True)
     _settle(qapp)
-    place = _place(area, 'xy')
+    place = _place(area, 'xy')                  # no header of its own: its title row
     strip_gear = place.settings_button
     assert strip_gear.isVisible() and strip_gear.toolTip() == 'Settings'
-    # Just before maximise, undock and close, which take TITLE_BUTTONS_ROOM.
     assert strip_gear.geometry().right() < place.max_button.x()
-    assert place.strip.width() - strip_gear.geometry().right() - 1 == TITLE_BUTTONS_ROOM
     assert not _place(area, 'table').settings_button.isVisible()
     strip_gear.click()
     assert opened == [strip_gear]
@@ -567,16 +604,27 @@ def test_a_panels_gear_is_left_of_its_titles_other_buttons(area, qapp):
     assert texts == ['Maximise', 'Undock', 'Settings…', 'Close']
     [action for action in menu.actions() if action.text() == 'Settings…'][0].trigger()
     assert opened == [strip_gear, None]
-    # The panel's own gear shows while its title does not.
+    # Its own gear shows only where its title row does not: nowhere, here.
     assert gear.isHidden()
-    area.set_titles_shown(False)
-    _settle(qapp)
-    assert not gear.isHidden()
     area.float_panel('xy')
     _settle(qapp)
     assert gear.isHidden() and area.panel('xy').window.group.settings_button.isVisible()
     area.dock('xy')
-    assert not gear.isHidden()
+    assert gear.isHidden()
+
+
+def test_in_its_own_header_its_gear_stands_just_before_its_buttons(area, qapp):
+    _headed(area, 'plot', closable=False, floatable=False)
+    opened = []
+    _host, header, _name = _headed(area, 'xy', home={'beside': 'plot', 'side': 'right'},
+                                   gear=True, settings=opened.append)
+    area.open_panel('xy')
+    _settle(qapp)
+    panel = area.panel('xy')
+    gear, buttons = panel.settings_button, panel.buttons
+    assert gear.isVisible() and buttons.isVisible() and gear.parentWidget() is header
+    assert buttons.x() - gear.geometry().right() - 1 == header.layout().spacing()
+    assert not _place(area, 'xy').settings_button.isVisible()     # no title row
 
 
 # ── Cards ────────────────────────────────────────────────────────────────
@@ -616,22 +664,6 @@ def test_each_place_is_a_card_with_a_gap_between_cards(area, qapp):
     middle = area.height() // 2
     assert _distance(_pixel(area, left, middle), xy.outline_color()) <= 30
     assert _distance(_pixel(area, left - GUTTER // 2, middle), window) <= 6
-
-
-def test_the_grip_mark_is_quieter_than_the_cards_outline(area, qapp):
-    from PySide6.QtGui import QPalette
-    from gui.panel_area import GRIP_HEIGHT
-
-    _panel(area, 'plot', closable=False, floatable=False)
-    _panel(area, 'xy', home={'beside': 'plot', 'side': 'right'})
-    area.open_panel('xy')
-    _settle(qapp)
-    place = _place(area, 'xy')
-    grip = place.grip
-    assert grip.isVisible()
-    mark = _pixel(grip, grip.width() // 2, 2 + GRIP_HEIGHT // 2)
-    window = grip.palette().color(QPalette.ColorRole.Window)
-    assert 0 < _distance(mark, window) < _distance(place.outline_color(), window)
 
 
 def test_the_time_plot_stays_in_the_tab(area, qapp):
@@ -863,3 +895,99 @@ def test_a_layouts_own_window_leaves_the_tab_as_described(area, qapp):
     _settle(qapp)
     assert area.is_floating('trace')
     assert area.describe()['tree'] == layout['tree']
+
+
+# ── Back along the foot of several places ────────────────────────────────
+
+
+def _one(key):
+    return ((key,), key)
+
+
+#: The time plot, the Table beside it and the XY plot right of both, with
+#: the CAN Trace along the foot of all three: a plot tab with every view open.
+_FOOT_OF_ALL = ('column', (('row', (_one('plot'), _one('table'), _one('xy'))), _one('trace')))
+
+
+def _trace_along_the_foot(area, qapp):
+    _panel(area, 'plot', closable=False, floatable=False)
+    _panel(area, 'table', home={'beside': 'plot', 'side': 'right', 'share': 0.3})
+    _panel(area, 'xy', home={'edge': 'right', 'share': 0.3})
+    _panel(area, 'trace', home={'edge': 'bottom', 'share': 0.38})
+    for key in ('table', 'xy', 'trace'):
+        area.open_panel(key)
+    _settle(qapp)
+    tree = area.describe()['tree']
+    assert _shape(tree) == _FOOT_OF_ALL
+    return tree
+
+
+def _as_before(area, before):
+    tree = area.describe()['tree']
+    assert _shape(tree) == _shape(before)
+    for now, then in zip(_all_sizes(tree), _all_sizes(before)):
+        assert abs(now - then) < 0.02
+
+
+def test_a_panel_along_the_foot_of_several_docks_back_along_all_of_them(area, qapp):
+    before = _trace_along_the_foot(area, qapp)
+    area.float_panel('trace')
+    _settle(qapp)
+    assert area.is_floating('trace')
+    area.dock('trace')
+    _settle(qapp)
+    _as_before(area, before)          # not under the time plot alone
+
+
+def test_a_panel_along_the_foot_of_several_opens_again_along_all_of_them(area, qapp):
+    before = _trace_along_the_foot(area, qapp)
+    area.close_panel('trace', user=True)
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, before)
+    area.close_panel('trace', user=True)
+    assert area.reopen_last() == 'trace'
+    _settle(qapp)
+    _as_before(area, before)
+
+
+def test_a_panel_under_some_places_of_a_row_docks_back_under_those_only(area, qapp):
+    # The Trace under the time plot and the Table, the XY plot beside all
+    # of them, the whole height of the tab.
+    for key in ('plot', 'table', 'xy', 'trace'):
+        _panel(area, key, closable=key != 'plot', home={'edge': 'right'})
+    area.restore_layout({'tree': {'split': 'row', 'sizes': [0.7, 0.3], 'children': [
+        {'split': 'column', 'sizes': [0.62, 0.38], 'children': [
+            {'split': 'row', 'sizes': [0.6, 0.4], 'children': [
+                {'panels': ['plot'], 'current': 'plot'},
+                {'panels': ['table'], 'current': 'table'}]},
+            {'panels': ['trace'], 'current': 'trace'}]},
+        {'panels': ['xy'], 'current': 'xy'}]}})
+    _settle(qapp)
+    before = area.describe()['tree']
+    area.float_panel('trace')
+    _settle(qapp)
+    area.dock('trace')
+    _settle(qapp)
+    _as_before(area, before)          # not under the time plot alone, nor under the XY plot
+    area.close_panel('trace', user=True)
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, before)
+
+
+def test_a_panel_named_in_a_layout_but_added_later_goes_along_the_foot_of_all(area, qapp):
+    for key in ('plot', 'table', 'xy'):
+        _panel(area, key, closable=key != 'plot', home={'edge': 'right'})
+    layout = {'tree': {'split': 'column', 'sizes': [0.62, 0.38], 'children': [
+        {'split': 'row', 'sizes': [0.4, 0.3, 0.3], 'children': [
+            {'panels': ['plot'], 'current': 'plot'},
+            {'panels': ['table'], 'current': 'table'},
+            {'panels': ['xy'], 'current': 'xy'}]},
+        {'panels': ['trace'], 'current': 'trace'}]}}
+    area.restore_layout(layout)
+    _settle(qapp)
+    _panel(area, 'trace', home={'edge': 'right'})     # the Trace comes after decode
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, layout['tree'])

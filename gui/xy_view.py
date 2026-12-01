@@ -35,7 +35,7 @@ from core.signal_store import SignalSeries
 from core.xy_data import (
     COLOR_LEVELS, EMPTY, XYPoints, color_steps, nearest_point, xy_at, xy_points,
 )
-from gui.panel_area import STRIP_BUTTON_SIZE, TITLE_BUTTONS_ROOM, HeaderBand
+from gui.panel_area import STRIP_BUTTON_SIZE, HeaderBand
 from gui.plot_icons import plot_icon
 from gui.plot_painting import PlotView, PreparedViewBox, grid_axes
 
@@ -370,10 +370,7 @@ class XYView(QWidget):
             self.export_button.setParent(self)
             self.export_button.hide()
         top.addWidget(self.settings_button)
-        # Where its panel's title has the gear too: left of the title's
-        # maximise, undock and close, so a title shown over this row never
-        # puts its close where the pointer went for the gear.
-        top.addSpacing(TITLE_BUTTONS_ROOM)
+        # Its panel's maximise, undock and close follow (gui.panel_area).
 
         # ── Its settings, in the box the gear opens ──────────────────────
         self.settings_box = QFrame(self, Qt.WindowType.Popup)

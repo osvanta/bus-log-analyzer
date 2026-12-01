@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 
 from core.export import _MAX_GRID_POINTS, _column_headers
 from core.signal_store import SignalSeries
+from gui.panel_area import HeaderBand
+from gui.trace_header import ElidedLabel
 
 #: A held value's share of the way from the text colour to the background.
 _HELD_SHADE = 0.45
@@ -140,17 +142,27 @@ class TabularView(QWidget):
         self.go_to.setPlaceholderText('Go to time, s')
         self.go_to.setMaximumWidth(140)
         self.go_to.returnPressed.connect(self._on_go_to)
-        self.summary = QLabel()
-        # It wraps, so a narrow table beside the plot is not held wider by it.
-        self.summary.setWordWrap(True)
-        top = QHBoxLayout()
-        top.setContentsMargins(4, 2, 4, 2)
+        # One line, cut with "…" (the whole of it in its tooltip), so a
+        # narrow table beside the plot is neither held wider nor taller by it.
+        self.summary = ElidedLabel()
+        # The panel's name, shown while its title row is not (gui.panel_area).
+        self.name_label = QLabel('Table')
+        self.name_label.setContentsMargins(0, 0, 4, 0)
+        self.name_label.hide()
+        # Its header band, as the other panels have: name, Go to time, the
+        # summary, then the panel's maximise, undock and close.
+        self.header = HeaderBand()
+        top = QHBoxLayout(self.header)
+        # As tall as the headers beside it: the band's own height.
+        top.setContentsMargins(6, 0, 0, 0)
+        top.setSpacing(6)
+        top.addWidget(self.name_label)
         top.addWidget(self.go_to)
         top.addWidget(self.summary, 1)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addLayout(top)
+        layout.addWidget(self.header)
         layout.addWidget(self.table, 1)
         QShortcut(QKeySequence.StandardKey.Copy, self.table, activated=self.copy_selection)
 

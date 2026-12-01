@@ -648,7 +648,7 @@ def test_a_tab_keeps_its_views_with_their_names_kinds_and_settings(window, qapp)
     window._apply_tab_settings({'xy_views': [saved['xy_views'][2]]})
     assert list(other.xy_views()) == ['xy-2'] and other.panels.panel('residency') is None
 
-def test_the_gear_is_where_its_titles_gear_is_never_under_its_close(window, qapp):
+def test_the_gear_stands_just_before_the_panels_buttons_in_its_header(window, qapp):
     from PySide6.QtCore import QPoint, QRect
     panel = window.plot_panel
     window.resize(1400, 800)
@@ -656,38 +656,35 @@ def test_the_gear_is_where_its_titles_gear_is_never_under_its_close(window, qapp
     panel.set_xy_view(True)
     qapp.processEvents()
     view, area = panel.xy_view, panel.panels
-    area._timer.stop()                      # the pointer is driven here
-    row_gear = view.settings_button
-    assert row_gear.isVisible()
+    gear, buttons = view.settings_button, area.panel('xy').buttons
+    assert gear.isVisible() and buttons.isVisible()
+    assert buttons.parentWidget() is view.header
+    assert not area._group_of('xy').strip.isVisible()          # no title row over it
 
     def on_screen(widget):
         return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
 
-    at_rest = on_screen(row_gear)
-    place = area._group_of('xy')
-    area.peek(place, hold=60)               # its title, over its own row
-    qapp.processEvents()
-    title_gear = place.settings_button
-    assert place.strip.isVisible() and title_gear.isVisible()
-    assert abs(on_screen(title_gear).center().x() - at_rest.center().x()) <= 1
-    assert not on_screen(place.close_button).intersects(at_rest)
-    assert not on_screen(place.max_button).intersects(at_rest)
-    title_gear.click()                      # opens under the title's gear
+    assert on_screen(buttons).left() > on_screen(gear).right()
+    assert abs(on_screen(buttons).center().y() - on_screen(gear).center().y()) <= 1
+    gear.click()                            # opens under the gear
     qapp.processEvents()
     box = view.settings_box
-    assert box.isVisible() and box.y() >= on_screen(title_gear).bottom()
+    assert box.isVisible() and box.y() >= on_screen(gear).bottom()
     box.hide()
-    area.peek(None)
-    # With titles shown as their own row, the title's gear opens the box
-    # under itself, not under the row's (hidden) gear below it.
-    window._set_panel_titles_shown(True)
+    # Sharing a place with the Table, it shows its tab: the title's gear
+    # opens the box under itself; the header's gear and buttons go.
+    panel.set_table_view(True)
+    area.restore_layout({'tree': {'split': 'row', 'sizes': [0.5, 0.5], 'children': [
+        {'panels': ['plot']}, {'panels': ['xy', 'table'], 'current': 'xy'}]}})
     qapp.processEvents()
-    assert not row_gear.isVisible() and title_gear.isVisible()
+    place = area._group_of('xy')
+    title_gear = place.settings_button
+    assert place.strip.isVisible() and title_gear.isVisible()
+    assert not gear.isVisible() and not buttons.isVisible()
     title_gear.click()
     qapp.processEvents()
     assert box.isVisible() and box.y() == on_screen(title_gear).bottom() + 1
     box.hide()
-    window._set_panel_titles_shown(False)
 
 
 # ── Deleting a view ──────────────────────────────────────────────────────
@@ -811,7 +808,7 @@ def test_delete_in_a_views_menu_deletes_it_and_close_keeps_it(window, qapp):
     [a for a in menu.actions() if a.text() == 'Delete'][0].trigger()
     assert key not in panel.xy_views() and panel.panels.panel(key) is None
 
-def test_its_header_is_a_band_the_title_covers_exactly(window, qapp):
+def test_its_header_is_a_band_with_the_panels_buttons_at_its_right_end(window, qapp):
     from PySide6.QtCore import QPoint, QRect
     from PySide6.QtGui import QPalette
     from gui.panel_area import TAB_HEIGHT, HeaderBand
@@ -821,7 +818,6 @@ def test_its_header_is_a_band_the_title_covers_exactly(window, qapp):
     panel.set_xy_view(True)
     qapp.processEvents()
     view, area = panel.xy_view, panel.panels
-    area._timer.stop()
     header = view.header
     assert isinstance(header, HeaderBand) and header.height() == TAB_HEIGHT
     assert view.name_label.parentWidget() is header and view.settings_button.parentWidget() is header
@@ -836,13 +832,10 @@ def test_its_header_is_a_band_the_title_covers_exactly(window, qapp):
     def on_screen(widget):
         return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
 
-    place = area._group_of('xy')
-    area.peek(place, hold=60)
-    qapp.processEvents()
-    assert on_screen(place.strip) == on_screen(header)        # the title covers it exactly
-    gear, title_gear = view.settings_button, place.settings_button
-    assert on_screen(title_gear).center().y() == on_screen(gear).center().y()
-    area.peek(None)
+    buttons = area.panel('xy').buttons
+    assert buttons.parentWidget() is header and buttons.isVisible()
+    assert on_screen(buttons).right() == on_screen(header).right()
+    assert on_screen(buttons).center().y() == on_screen(view.settings_button).center().y()
 
 
 def _plotted_area(plot):

@@ -96,7 +96,9 @@ from gui.plot_tabs import (
 )
 from gui.plot_tag import PlotTag, load_plot_tag, save_plot_tag
 from gui.panel_area import GUTTER, gutter_splitter, layout_keys
-from gui.plot_widget import PlotPanel
+from gui.plot_widget import (
+    COLUMN_CHOICES_VERSION, COLUMN_CHOICES_VERSION_KEY, PlotPanel,
+)
 from gui.signal_tree import MARGIN as SIGNAL_PANEL_MARGIN, SignalTreeWidget
 from gui.calculated_signal_dialog import CalculatedSignalDialog, CalculationWorker
 from gui.raw_frame_dialog import RawFrameDialog
@@ -420,8 +422,7 @@ class MainWindow(QMainWindow):
         # The signal panel's tree band is as high as this tab's time plot band.
         panel.plot_header.installEventFilter(self)
         panel.set_tag(self._plot_tag)
-        columns = read_setting(self._user_settings_path, 'signal_table_columns', {})
-        panel.set_column_choices(columns if isinstance(columns, dict) else {})
+        panel.set_column_choices(self._saved_column_choices())
         panel.set_raw_format_lookup(self._raw_format_of)
         panel.set_decoded_source(lambda: self.store)
         if self.plot_tabs.count():
@@ -453,12 +454,7 @@ class MainWindow(QMainWindow):
         panel.markersChanged.connect(lambda p=panel: self._share_markers(p))
         panel.clearRequested.connect(self.clear_plot)
         panel.cursor1Moved.connect(lambda x, p=panel: self._forward_cursor1(p, x))
-        # Its panels: titles as Display ▸ Show panel titles says, and an own
-        # window named after the tab.
-        if getattr(self, '_panel_titles_shown', None) is None:
-            self._panel_titles_shown = bool(read_setting(
-                self._user_settings_path, 'panel_titles_shown', False))
-        panel.panels.set_titles_shown(self._panel_titles_shown)
+        # Its panels: an own window named after the tab.
         panel.panels.window_title = lambda title, p=panel: self._window_title_for(p, title)
         panel.panelClosedByUser.connect(lambda key, p=panel: self._on_panel_closed(p, key))
         panel.panels.panelsChanged.connect(self._panels_changed)
@@ -1425,13 +1421,24 @@ class MainWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
+    def _saved_column_choices(self) -> dict:
+        """The signal table's columns as the user last chose them. Choices
+        saved before the defaults changed are dropped, once: back then every
+        column could start on, so a table showed them all."""
+        columns = read_setting(self._user_settings_path, 'signal_table_columns', {})
+        if (not isinstance(columns, dict)
+                or columns.get(COLUMN_CHOICES_VERSION_KEY) != COLUMN_CHOICES_VERSION):
+            return {}
+        return columns
+
     def _save_column_choices(self, choices: dict) -> None:
         # Every tab's signal table has the same columns. A tab that already
         # has them says nothing, so this ends with the last tab.
         for panel in self.plot_tabs.panels():
             panel.set_column_choices(choices)
         try:
-            write_setting(self._user_settings_path, 'signal_table_columns', dict(choices))
+            write_setting(self._user_settings_path, 'signal_table_columns',
+                          {**choices, COLUMN_CHOICES_VERSION_KEY: COLUMN_CHOICES_VERSION})
         except OSError as exc:
             self._log(f'Settings save warning: {exc}')
 
@@ -1986,13 +1993,6 @@ class MainWindow(QMainWindow):
         hide.setChecked(self.btn_hide_line.isChecked())
         hide.setEnabled(self.btn_hide_line.isEnabled())
         hide.setToolTip('The data points only, once they are shown')
-        menu.addSeparator()
-        titles = menu.addAction('Show panel titles')
-        titles.setCheckable(True)
-        titles.setChecked(bool(self._panel_titles_shown))
-        titles.triggered.connect(self._set_panel_titles_shown)
-        titles.setToolTip("Every panel's title in view. Off: a panel shows its title "
-                          'while the pointer rests on its top edge.')
 
     def _fill_more_menu(self, menu: QMenu) -> None:
         clear = menu.addAction(plot_icon('clear_plot'), 'Clear Plot', self.clear_plot)
@@ -2135,17 +2135,6 @@ class MainWindow(QMainWindow):
             self.btn_zoom_rect.isChecked()
             or self.plot_panel.panels.maximised() is not None)
 
-    def _set_panel_titles_shown(self, shown: bool) -> None:
-        """Display ▸ Show panel titles: every panel's title in view, or each
-        only while the pointer is at its panel's top edge."""
-        self._panel_titles_shown = bool(shown)
-        for panel in self.plot_tabs.panels():
-            panel.panels.set_titles_shown(shown)
-        try:
-            write_setting(self._user_settings_path, 'panel_titles_shown', bool(shown))
-        except OSError as exc:
-            self._log(f'Settings save warning: {exc}')
-
     def _window_title_for(self, panel: PlotPanel, title: str) -> str:
         """A panel's own window names its plot tab too."""
         for each, name in zip(self.plot_tabs.panels(), self.plot_tabs.names()):
@@ -2251,7 +2240,7 @@ class MainWindow(QMainWindow):
             self.plotCursor1Moved.connect(dialog.follow_time)
             self._raw_frame_dialog = dialog
         area.add('trace', dialog, 'CAN Trace', home={'edge': 'bottom', 'share': 0.38},
-                 name_label=dialog.name_label)
+                 name_label=dialog.name_label, header=dialog.header)
         area.open_panel('trace')
         if tab._cursor1_enabled:
             dialog.follow_time(tab.v_line.value())
