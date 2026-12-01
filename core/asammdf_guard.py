@@ -33,8 +33,9 @@ four thousand million records for thirty made Decode run without end while
 memory grew. ``install()`` wraps the ``_read`` of asammdf's MDF3 and MDF4
 readers, which every open of a file passes through, and the step inside it
 that builds asammdf's bus-logging map: once the groups are known, each count
-is lowered to the records its data blocks can hold. A count that is not too
-large is never changed.
+is lowered to the records its data blocks can hold, a compressed block holding
+at most what its bytes can inflate to. A count that is not too large is never
+changed.
 """
 
 from __future__ import annotations
@@ -117,7 +118,7 @@ def bound_record_counts_v4(mdf) -> None:
                 record_size += channel_group.invalidation_bytes_nr
         if record_size <= 0:
             continue  # no bytes per record: nothing in the file bounds it
-        stored = sum(int(block.original_size or 0) for block in group.get_data_blocks())
+        stored = sum(_bounded_size(block) for block in group.get_data_blocks())
         held = stored // record_size
         if channel_group.cycles_nr <= held:
             continue
@@ -125,6 +126,24 @@ def bound_record_counts_v4(mdf) -> None:
         virtual = mdf.virtual_groups.get(mdf.virtual_groups_map.get(index))
         if virtual is not None and virtual.cycles_nr > held:
             virtual.cycles_nr = held
+
+
+# Deflate, the only compression MDF4 uses (DZ blocks, plain or transposed),
+# never gives more than 1,032 bytes for one.
+_DEFLATE_MOST = 1032
+
+
+def _bounded_size(block) -> int:
+    """The bytes a data block can give: as stated, unless a compressed block
+    states more than its compressed bytes could ever inflate to. Such a size
+    is lowered to that bound, also for asammdf, which sizes its buffers by
+    it: a 56 KB file stating 1 TB was otherwise taken at its word."""
+    size = int(block.original_size or 0)
+    packed = int(getattr(block, "compressed_size", 0) or 0)
+    if 0 < packed < size and size > packed * _DEFLATE_MOST:
+        size = packed * _DEFLATE_MOST
+        block.original_size = size
+    return size
 
 
 def bound_record_counts_v3(mdf, stream) -> None:

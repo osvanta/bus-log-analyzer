@@ -29,6 +29,9 @@ from core.signal_store import SignalSeries
 
 #: Cells aimed at along each axis when the grid is chosen automatically.
 AUTO_CELLS = 20
+# The most cells one axis of the map gets, however narrow the width asked for:
+# 10,000 a side was 10^8 cells, gigabytes and minutes on the window's thread.
+MOST_CELLS = 200
 
 
 def _arrays(series: SignalSeries) -> tuple[np.ndarray, np.ndarray]:
@@ -156,8 +159,8 @@ def residency(x: SignalSeries, y: SignalSeries,
     used = weight > 0
     basis_x = parts.x[used] if used.any() else parts.x
     basis_y = parts.y[used] if used.any() else parts.y
-    x_edges = edges_for(basis_x, x_bins, AUTO_CELLS)
-    y_edges = edges_for(basis_y, y_bins, AUTO_CELLS)
+    x_edges = edges_for(basis_x, x_bins, AUTO_CELLS, MOST_CELLS)
+    y_edges = edges_for(basis_y, y_bins, AUTO_CELLS, MOST_CELLS)
     grid = (x_edges, y_edges)
     weights, _, _ = np.histogram2d(parts.x, parts.y, bins=grid, weights=weight)
     times, _, _ = np.histogram2d(parts.x, parts.y, bins=grid, weights=parts.durations)

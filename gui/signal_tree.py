@@ -33,7 +33,35 @@ from gui.tab_drawing import TAB_HEIGHT
 MARGIN = 6
 
 
-def search_pattern(text: str) -> re.Pattern[str] | None:
+class WildcardSearch:
+    """Finds a search box's text in a name: see search_pattern().
+
+    Each part between two ``*`` is found in turn, at its first place after
+    the part before it, which finds a name exactly when the whole pattern
+    does. One regular expression with a ``.*`` for every ``*`` tried every
+    way of placing them instead: ``******q`` took a quarter of a second a
+    name, minutes for a measurement's signals, on the window's thread.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._parts = [
+            re.compile(''.join('.' if char == '?' else re.escape(char) for char in part),
+                       re.IGNORECASE | re.DOTALL)
+            for part in text.split('*') if part
+        ]
+
+    def search(self, name: str) -> bool:
+        position = 0
+        for part in self._parts:
+            found = part.search(name, position)
+            if found is None:
+                return False
+            position = found.end()
+        return True
+
+
+def search_pattern(text: str) -> WildcardSearch | None:
     """What the search box finds, or None when it is empty.
 
     The text can be anywhere in a name, in any case. ``*`` stands for any
@@ -43,11 +71,7 @@ def search_pattern(text: str) -> re.Pattern[str] | None:
     text = text.strip()
     if not text:
         return None
-    regex = ''.join(
-        '.*' if char == '*' else '.' if char == '?' else re.escape(char)
-        for char in text
-    )
-    return re.compile(regex, re.IGNORECASE | re.DOTALL)
+    return WildcardSearch(text)
 
 
 class SignalTree(QTreeWidget):

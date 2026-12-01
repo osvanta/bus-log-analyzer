@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 
 import pyqtgraph as pg
 from PySide6.QtGui import QColor
@@ -33,6 +34,16 @@ from core.bus_types import decode_key
 _MAX_COLUMN_WIDTH = 10_000      # pixels; beyond any screen
 _MAX_COLUMNS = 32               # the table has 5; a later version may have more
 _MAX_INDEX = 1_000_000          # a tab or MultiStack row number
+
+# What one configuration may ask of the window. Past these a file is cut, and
+# File ▸ Open configuration says so: 300 tabs held the window 44 s and 5,000
+# never finished, 4,000 markers 10 s (break test, November 2026).
+MAX_TABS = 50
+MAX_MARKERS = 500
+# Views (XY plot, histogram, residency map, GPS track) one tab opens.
+MAX_VIEWS_PER_TAB = 32
+# A configuration of 20,000 signals is about 2 MB.
+MAX_FILE_BYTES = 64 * 1024 * 1024
 
 _FLAGS = ('step_lines', 'show_data_points', 'hide_plot_lines', 'multi_axis', 'stacked',
           'multistack', 'cursor1', 'cursor2', 'name_show_channel', 'name_show_message',
@@ -46,9 +57,34 @@ class ConfigurationError(ValueError):
     """The file holds no configuration. Its text is the reason, for the user."""
 
 
-def parse(text: str) -> dict:
+def read_file(path, notes: list[str] | None = None) -> dict:
+    """The configuration in the file at *path*, as parse() gives it.
+
+    Raises OSError when the file cannot be read (FileNotFoundError when there
+    is none) and ConfigurationError when it holds no configuration: one
+    larger than any configuration is refused before it is read.
+    """
+    size = os.stat(path).st_size
+    if size > MAX_FILE_BYTES:
+        raise ConfigurationError(
+            f'The file is {size / 2**20:,.0f} MB, too large to be a configuration '
+            f'(at most {MAX_FILE_BYTES // 2**20} MB).')
+    with open(path, 'rb') as file:
+        raw = file.read(MAX_FILE_BYTES + 1)
+    try:
+        # A byte order mark, as some editors write, is not part of the JSON.
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise ConfigurationError(
+            'The file is not text: a configuration is JSON text, as '
+            'File ▸ Save configuration writes it.') from None
+    return parse(text, notes)
+
+
+def parse(text: str, notes: list[str] | None = None) -> dict:
     """The configuration in *text*, the content of a file, normalised.
-    Raises ConfigurationError when it holds none."""
+    Raises ConfigurationError when it holds none. What is left out for
+    being past a limit is told in *notes*, when given, for the user."""
     try:
         data = json.loads(text)
     except RecursionError:
@@ -56,7 +92,28 @@ def parse(text: str) -> dict:
             'The file is nested too deeply to be a configuration.') from None
     except ValueError as exc:
         raise ConfigurationError(f'The file is not valid JSON: {exc}') from exc
+    if notes is not None:
+        notes.extend(past_limits(data))
     return normalised(data)
+
+
+def past_limits(data) -> list[str]:
+    """What normalised() leaves out of *data* for being past a limit, in
+    words for the user; empty when nothing is."""
+    if not isinstance(data, dict):
+        return []
+    notes = []
+    tabs = data.get('tabs')
+    if isinstance(tabs, list):
+        count = sum(isinstance(tab, dict) for tab in tabs)
+        if count > MAX_TABS:
+            notes.append(f'It has {count:,} tabs: the first {MAX_TABS} are opened.')
+    markers = data.get('markers')
+    if isinstance(markers, list):
+        count = sum(isinstance(item, (dict, list)) for item in markers)
+        if count > MAX_MARKERS:
+            notes.append(f'It has {count:,} markers: the first {MAX_MARKERS} are set.')
+    return notes
 
 
 def normalised(data) -> dict:
@@ -149,7 +206,7 @@ def _markers(value) -> list | None:
     each and leaves out one without a time."""
     if not isinstance(value, list):
         return None
-    return [item for item in value if isinstance(item, (dict, list))]
+    return [item for item in value if isinstance(item, (dict, list))][:MAX_MARKERS]
 
 
 def _generated_signals(value) -> list | None:
@@ -232,6 +289,8 @@ def _tab(tab: dict) -> dict:
             value = _flag(value)
         elif name == 'signals':
             value = _signals(value)
+        elif name == 'xy_views':
+            value = value[:MAX_VIEWS_PER_TAB] if isinstance(value, list) else None
         if value is not None:
             out[name] = value
     return out
@@ -240,7 +299,7 @@ def _tab(tab: dict) -> dict:
 def _tabs(value) -> list | None:
     if not isinstance(value, list):
         return None
-    return [_tab(tab) for tab in value if isinstance(tab, dict)]
+    return [_tab(tab) for tab in [tab for tab in value if isinstance(tab, dict)][:MAX_TABS]]
 
 
 def _last_session(value) -> dict | None:

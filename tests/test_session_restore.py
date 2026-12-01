@@ -137,18 +137,53 @@ def test_a_damaged_file_raises(tmp_path, content):
 def test_a_write_cut_short_leaves_the_previous_session_whole(tmp_path, monkeypatch):
     path = tmp_path / session_restore.FILE_NAME
     session_restore.write(path, {'signals': [{'key': 'kept'}]}, None)
-    real_write_text = Path.write_text
+    from gui import user_settings
+    real_fdopen = user_settings.os.fdopen
 
-    def cut_short(self, text, *args, **kwargs):
-        real_write_text(self, text[:10], *args, **kwargs)
-        raise OSError('disk full')
+    class CutShort:
+        """The file being written: the disk fills after ten characters."""
 
-    monkeypatch.setattr(Path, 'write_text', cut_short)
+        def __init__(self, *args, **kwargs):
+            self._file = real_fdopen(*args, **kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._file.close()
+
+        def write(self, text):
+            self._file.write(text[:10])
+            raise OSError('disk full')
+
+    monkeypatch.setattr(user_settings.os, 'fdopen', CutShort)
     with pytest.raises(OSError):
         session_restore.write(path, {'signals': [{'key': 'new'}]}, None)
     monkeypatch.undo()
 
     assert session_restore.read(path)['signals'] == [{'key': 'kept'}]
+    # Nor is the half-written file left beside it.
+    assert sorted(item.name for item in tmp_path.iterdir()) == [path.name]
+
+
+def test_two_writers_never_share_a_temporary_file(tmp_path, monkeypatch):
+    """Each write has a file of its own beside the session: a second window
+    writing at the same moment used the same .tmp name."""
+    from gui import user_settings
+    path = tmp_path / session_restore.FILE_NAME
+    used = []
+    real_replace = user_settings.os.replace
+
+    def replace(source, target):
+        used.append(Path(source).name)
+        real_replace(source, target)
+
+    monkeypatch.setattr(user_settings.os, 'replace', replace)
+    session_restore.write(path, {'signals': [{'key': 'a'}]}, None)
+    session_restore.write(path, {'signals': [{'key': 'b'}]}, None)
+
+    assert len(set(used)) == 2
+    assert session_restore.read(path)['signals'] == [{'key': 'b'}]
 
 
 def test_the_summary_names_the_measurement_the_signals_and_the_save():

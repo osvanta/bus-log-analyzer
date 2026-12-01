@@ -34,6 +34,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QMessageBox, QWidget
 
 from gui import configuration, release_test
+from gui.user_settings import write_json
 
 FILE_NAME = 'osvanta_last_session.json'
 DISABLE_VARIABLE = 'OSVANTA_SESSION_RESTORE'
@@ -120,10 +121,9 @@ def read(path: Path) -> dict | None:
     OSError when it cannot be read and ValueError when it is not a
     configuration."""
     try:
-        text = path.read_text(encoding='utf-8')
+        return configuration.read_file(path)
     except FileNotFoundError:
         return None
-    return configuration.parse(text)
 
 
 def write(path: Path, config: dict, saved_to: str | None) -> None:
@@ -132,9 +132,9 @@ def write(path: Path, config: dict, saved_to: str | None) -> None:
     leaves the previous session whole. Raises OSError."""
     data = dict(config)
     data[_SESSION_KEY] = {'saved_to': saved_to}
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(data, indent=2), encoding='utf-8')
-    os.replace(temporary, path)
+    # A temporary file of its own: a second window writing at the same
+    # moment no longer shares one .tmp name with this one.
+    write_json(path, data)
 
 
 def saved_to(data: dict) -> str | None:

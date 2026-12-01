@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.user_settings import write_json
+
 # Between the tag's parts, as between the parts of the cursor readout.
 SEPARATOR = '   |   '
 MAX_TEXT_LENGTH = 80
@@ -92,7 +94,7 @@ def save_plot_tag(path: Path, tag: PlotTag) -> None:
     settings[_SETTINGS_KEY] = {
         'text': tag.text, 'user_name': tag.user_name, 'date': tag.date,
     }
-    path.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+    write_json(path, settings)
 
 
 class PlotTagDialog(QDialog):

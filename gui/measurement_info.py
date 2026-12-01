@@ -74,6 +74,12 @@ def general_rows(info: FileInfo, store, channel_config) -> list[tuple[str, str]]
 
 
 def _store_span(store) -> float | None:
+    # Read from the groups' first and last records where the store can: a
+    # lazily read MF4 then reads none of its samples on the window's thread.
+    time_bounds = getattr(store, 'time_bounds', None)
+    if time_bounds is not None:
+        _start, end = time_bounds()
+        return None if end is None else max(0.0, float(end))
     end = 0.0
     found = False
     for key in store.all_keys():

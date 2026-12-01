@@ -983,7 +983,8 @@ class PanelArea(QWidget):
         """Arrange the panels as describe() gave them. Panels it names that
         are not here yet go to their place once they come; panels it does not
         name stay closed, but one that cannot close stays open."""
-        if not isinstance(layout, dict) or not isinstance(layout.get('tree'), dict):
+        layout = clean_layout(layout)
+        if layout is None:
             return
         self.restore()
         self.dock_all()
@@ -1402,11 +1403,111 @@ def layout_keys(layout) -> list[str]:
     """Every panel a described layout shows, in the tab or in a window."""
     if not isinstance(layout, dict):
         return []
-    keys = _tree_keys(layout.get('tree'))
-    for entry in layout.get('windows') or []:
-        if isinstance(entry, dict):
-            keys += [key for key in entry.get('panels') or [] if isinstance(key, str)]
+    # The tree read as restore_layout() reads it: a damaged one raised here.
+    tree = clean_layout({'tree': layout.get('tree')})
+    keys = _tree_keys(tree['tree']) if tree is not None else []
+    windows = layout.get('windows')
+    for entry in windows if isinstance(windows, list) else []:
+        panels = entry.get('panels') if isinstance(entry, dict) else None
+        if isinstance(panels, list):
+            keys += [key for key in panels if isinstance(key, str)]
     return keys
+
+
+# How deep a described tree is read, and how far a panel window may lie from
+# the screen's origin, in pixels.
+_MAX_DEPTH = 16
+_MAX_COORDINATE = 100_000
+
+
+def clean_layout(layout) -> dict | None:
+    """*layout*, as describe() gives it, with only what restore_layout() can
+    use: None when it holds no tree.
+
+    A configuration is edited by hand or damaged. A size of -1, 1e400 or
+    text, a rect that is not four numbers or a panel named twice raised in
+    the middle of loading a configuration, or left a panel that could not
+    close (break test, December 2026). What is not of its kind is left out:
+    a size goes back to an equal share, a place without panels is dropped,
+    a panel named again after its first place is left out there.
+    """
+    if not isinstance(layout, dict):
+        return None
+    seen: set[str] = set()
+    tree = _clean_node(layout.get('tree'), seen, 0)
+    if tree is None:
+        return None
+    out = {'tree': tree}
+    windows = []
+    for entry in layout.get('windows') or [] if isinstance(layout.get('windows'), list) else []:
+        window = _clean_window(entry)
+        if window is not None:
+            windows.append(window)
+    if windows:
+        out['windows'] = windows
+    return out
+
+
+def _clean_node(node, seen: set[str], depth: int) -> dict | None:
+    if not isinstance(node, dict) or depth > _MAX_DEPTH:
+        return None
+    if 'panels' in node:
+        panels = node.get('panels')
+        keys = []
+        for key in panels if isinstance(panels, list) else []:
+            if isinstance(key, str) and key not in seen:
+                seen.add(key)
+                keys.append(key)
+        if not keys:
+            return None
+        out = {'panels': keys}
+        if node.get('current') in keys:
+            out['current'] = node['current']
+        return out
+    children = node.get('children')
+    if not isinstance(children, list):
+        return None
+    sizes = node.get('sizes') if isinstance(node.get('sizes'), list) else []
+    kept, kept_sizes = [], []
+    for index, child in enumerate(children):
+        cleaned = _clean_node(child, seen, depth + 1)
+        if cleaned is None:
+            continue
+        size = sizes[index] if index < len(sizes) else None
+        usable = (isinstance(size, (int, float)) and not isinstance(size, bool)
+                  and math.isfinite(size) and 0 < size <= 1)
+        kept.append(cleaned)
+        kept_sizes.append(float(size) if usable else None)
+    if not kept:
+        return None
+    if len(kept) == 1:
+        return kept[0]
+    share = round(1 / len(kept), 4)
+    return {'split': 'row' if node.get('split') == 'row' else 'column',
+            'sizes': [share if size is None else size for size in kept_sizes],
+            'children': kept}
+
+
+def _clean_window(entry) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    panels = [key for key in entry.get('panels') or []
+              if isinstance(key, str)] if isinstance(entry.get('panels'), list) else []
+    rect = entry.get('rect')
+    if not panels or not (isinstance(rect, list) and len(rect) == 4):
+        return None
+    numbers = []
+    for value in rect:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            return None
+        numbers.append(int(min(max(value, -_MAX_COORDINATE), _MAX_COORDINATE)))
+    if numbers[2] < 1 or numbers[3] < 1:
+        return None
+    out = {'panels': panels, 'rect': numbers}
+    if isinstance(entry.get('screen'), str):
+        out['screen'] = entry['screen']
+    return out
 
 
 def _tree_keys(node) -> list[str]:

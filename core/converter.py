@@ -221,7 +221,9 @@ def _batched_mf4_writer(path: Path):
             else:
                 self.last_timestamp = max(self.last_timestamp, timestamp)
             channel = channel2int(msg.channel)
-            data = bytes(msg.data)
+            # A CAN FD frame holds at most 64 bytes; a longer line in a text log
+            # is cut there, as the MF4 row has room for no more.
+            data = bytes(msg.data)[:64]
             if msg.is_fd:
                 dlc = len2dlc(msg.dlc)
                 fd = (int(msg.error_state_indicator), int(msg.bitrate_switch), 1)

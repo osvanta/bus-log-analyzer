@@ -77,7 +77,7 @@ from gui.brand_logo import BrandLogo, leave_logo_unframed
 from gui.dbc_manager import DBCManagerDialog
 from gui.edge_tab import EdgeTab
 from gui.help_menu import HelpMenu
-from gui.user_settings import read_setting, write_setting
+from gui.user_settings import read_setting, write_json, write_setting
 from core.signal_store import SignalStore
 from gui.overflow_row import OverflowButtonRow
 from gui.plot_icons import icon_button, plot_icon
@@ -193,6 +193,14 @@ def _remove_leftover_trace_files() -> None:
 # core.readers.mdf_recovery names its copies so; see make_bounded_mdf4_copy().
 _RECOVERY_COPY_PATTERN = 'osvanta_recovered_*'
 
+# Lines the Log and Diagnostics panels keep; older ones are dropped.
+LOG_PANEL_MAX_LINES = 5000
+# Missing signals of one batch named one per line; the rest are counted.
+MISSING_SIGNALS_NAMED = 20
+# A CSV export of more rows than this asks first; past the most, it is refused.
+CSV_ASK_ROWS = 5_000_000
+CSV_MOST_ROWS = 100_000_000
+
 
 def remove_leftover_recovery_copies(directory: str | os.PathLike | None = None) -> tuple[int, int]:
     """Delete repaired MDF copies a crashed or killed session left behind.
@@ -221,6 +229,42 @@ def remove_leftover_recovery_copies(directory: str | os.PathLike | None = None) 
         removed += 1
         freed += size
     return removed, freed
+
+
+def _let_go(dialog: QWidget | None) -> None:
+    """Close and delete a dialog shown before, which a new one replaces: a
+    window's child is otherwise kept, hidden, until the window goes, one
+    more for every time it was opened."""
+    if dialog is None:
+        return
+    try:
+        dialog.close()
+        dialog.deleteLater()
+    except RuntimeError:
+        pass        # Qt deleted it already
+
+
+def path_answers(path: str, wait_s: float = 3.0) -> bool | None:
+    """Whether *path* exists, as Path.exists() says; None when no answer came
+    within *wait_s* seconds.
+
+    A network share that does not answer holds Path.exists() 21 to 42 s,
+    and on the window's thread that froze the window as long (break test,
+    November 2026). The question is asked on a thread of its own, left to
+    finish by itself when the answer is late.
+    """
+    answer: list[bool] = []
+
+    def ask() -> None:
+        try:
+            answer.append(Path(path).exists())
+        except (OSError, ValueError):
+            answer.append(False)
+
+    asking = threading.Thread(target=ask, name='path-answers', daemon=True)
+    asking.start()
+    asking.join(wait_s)
+    return answer[0] if answer else None
 
 
 class MainWindow(QMainWindow):
@@ -312,6 +356,9 @@ class MainWindow(QMainWindow):
         self._pending_plot_own_axis: dict[str, bool] = {}
         self._pending_plot_multistack: dict[str, int] = {}
         self._calc_plot_targets: dict[str, list[PlotPanel]] = {}
+        # Signals a batch of adds could not find, told in one summary at its
+        # end; None outside a batch.
+        self._missing_keys: list[str] | None = None
         self._temporary_plot_handoff: dict | None = None
         self._temporary_plot_config_path = (
             self._settings_folder() / 'osvanta_temp_plot_config.json'
@@ -524,8 +571,13 @@ class MainWindow(QMainWindow):
         self.plot_tabs.add_tab()
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
+        # The oldest lines go once there are this many: a configuration naming
+        # two million missing signals once grew the panel to 2.6 GB. The log
+        # file keeps its own limit.
+        self.log_box.document().setMaximumBlockCount(LOG_PANEL_MAX_LINES)
         self.diagnostics_box = QTextEdit()
         self.diagnostics_box.setReadOnly(True)
+        self.diagnostics_box.document().setMaximumBlockCount(LOG_PANEL_MAX_LINES)
         self.measurement_box = QTextEdit()
         self.measurement_box.setReadOnly(True)
 
@@ -1345,6 +1397,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, 'Measurement info', f'The file cannot be read: {exc}')
             return
+        _let_go(getattr(self, '_info_dialog', None))
         self._info_dialog = MeasurementInfoDialog(info, self.store, self.channel_config, self)
         self._info_dialog.show()
 
@@ -1363,6 +1416,7 @@ class MainWindow(QMainWindow):
             properties = describe_signal(key, series, self.channel_config, calculated)
         finally:
             QApplication.restoreOverrideCursor()
+        _let_go(getattr(self, '_properties_dialog', None))
         self._properties_dialog = SignalPropertiesDialog(properties, self)
         self._properties_dialog.show()
 
@@ -1698,6 +1752,12 @@ class MainWindow(QMainWindow):
         frames = getattr(store, 'raw_frame_store', None)
         if frames is not None:
             frames.close()
+        # The repaired copy of a damaged MF4 whose Decode failed stayed in the
+        # temp folder until the next start: a whole copy of the measurement
+        # (break test, November 2026). Only on Windows, which refuses to
+        # delete a copy another running window still reads.
+        if sys.platform == 'win32':
+            remove_leftover_recovery_copies()
 
     def _close_trace_window(self) -> None:
         """Close the Trace window and let it go. Closed, it is still this
@@ -2894,7 +2954,7 @@ class MainWindow(QMainWindow):
         if not path:
             return False
         try:
-            Path(path).write_text(json.dumps(config, indent=2), encoding='utf-8')
+            write_json(Path(path), config)
             self._log(f'Saved configuration: {path}')
             self._update_status('Configuration saved', 'Load it later to reopen the measurement file, database, and plotted signals')
         except Exception as exc:
@@ -2920,13 +2980,26 @@ class MainWindow(QMainWindow):
             return
         # Refused here, before any of it is applied, when it is no
         # configuration; a wrong value inside one is left out instead.
+        notes: list[str] = []
         try:
-            data = configuration.parse(Path(path).read_text(encoding='utf-8'))
+            data = configuration.read_file(path, notes)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, 'Load configuration failed',
+                f'The file could not be read:\n\n{path}\n\n{exc.strerror or exc}')
+            return
         except Exception as exc:
             QMessageBox.critical(self, 'Load configuration failed', str(exc))
             return
         self._config_path = path
         self._config_snapshot = data
+        for note in notes:
+            self._log(f'Configuration cut: {note}')
+        if notes:
+            QMessageBox.information(
+                self, 'Configuration cut',
+                'This configuration asks for more than the window opens:\n\n'
+                + '\n'.join(notes))
         self._apply_configuration(data, path)
 
     def _apply_configuration(self, data: dict, path: str) -> None:
@@ -3017,26 +3090,35 @@ class MainWindow(QMainWindow):
         self._pending_tabs = saved
         self._update_measurement_tab()
 
+        problem = None
         if not cfg_mpath:
-            QMessageBox.warning(
-                self, 'Incomplete configuration',
-                'The configuration file contains no measurement file path.'
-            )
-            return
-        if not Path(cfg_mpath).exists():
-            QMessageBox.warning(
-                self, 'Measurement file not found',
-                f'The measurement file referenced by this configuration could not be found:\n\n'
-                f'{cfg_mpath}\n\n'
-                'Use "Open Measurement" to locate it, then try again.'
-            )
-            return
-        if dbc_required_for(cfg_mpath) and self.channel_config.is_empty():
-            QMessageBox.warning(
-                self, 'Incomplete configuration',
-                'This measurement file requires a database (DBC, ARXML or LDF), '
-                'but the configuration file does not contain one.'
-            )
+            problem = ('Incomplete configuration',
+                       'The configuration file contains no measurement file path.')
+        else:
+            found = path_answers(cfg_mpath)
+            if found is None:
+                problem = (
+                    'Measurement file not reachable',
+                    f'The folder of the measurement file referenced by this configuration '
+                    f'did not answer:\n\n{cfg_mpath}\n\n'
+                    'A network share may be offline. Check the connection, or use '
+                    '"Open Measurement" to locate the file, then try again.')
+            elif not found:
+                problem = (
+                    'Measurement file not found',
+                    f'The measurement file referenced by this configuration could not be found:\n\n'
+                    f'{cfg_mpath}\n\n'
+                    'Use "Open Measurement" to locate it, then try again.')
+            elif dbc_required_for(cfg_mpath) and self.channel_config.is_empty():
+                problem = (
+                    'Incomplete configuration',
+                    'This measurement file requires a database (DBC, ARXML or LDF), '
+                    'but the configuration file does not contain one.')
+        if problem is not None:
+            # The layout keeps waiting for its decode, on purpose: until the
+            # next one, neither the minute's refresh nor the close replaces
+            # the last session with half of it.
+            QMessageBox.warning(self, *problem)
             return
 
         self._log(f'Configuration loaded: {path}')
@@ -3159,9 +3241,14 @@ class MainWindow(QMainWindow):
             self.plot_panel.begin_batch_add()
 
         plotted = 0
-        for key in keys:
-            if self.add_signal_to_plot(key, fit=False):
-                plotted += 1
+        outer_missing, self._missing_keys = self._missing_keys, []
+        try:
+            for key in keys:
+                if self.add_signal_to_plot(key, fit=False):
+                    plotted += 1
+        finally:
+            missing, self._missing_keys = self._missing_keys, outer_missing
+        self._log_missing_signals(missing)
 
         if batch:
             self.plot_panel.end_batch_add()
@@ -3286,7 +3373,10 @@ class MainWindow(QMainWindow):
         else:
             series = active_store.get_series(key)
         if not series:
-            self._log(f'Signal not found: {key}')
+            if self._missing_keys is not None:
+                self._missing_keys.append(key)
+            else:
+                self._log(f'Signal not found: {key}')
             return False
         # Only fit when the plot was empty before this add — preserves user's
         # zoom when adding signals to an already-populated plot.
@@ -3559,6 +3649,29 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, 'Save failed', str(exc))
 
     def _write_export_csv(self, series_items, path, timebase=None) -> bool:
+        # Counted first, as for Excel: a 1 µs recurrence over an hour asked
+        # for a table of 3,600 million rows, built whole before any was
+        # written, on the window's thread.
+        data_rows = ExportService.count_data_rows(series_items, timebase=timebase)
+        if data_rows > CSV_MOST_ROWS:
+            QMessageBox.warning(
+                self, 'Too many rows',
+                f'The export would have {data_rows:,} rows, more than the '
+                f'{CSV_MOST_ROWS:,} one CSV file is written with.\n\n'
+                'Choose a longer recurrence time, a reference signal, or fewer '
+                'signals.')
+            return False
+        if data_rows > CSV_ASK_ROWS:
+            answer = QMessageBox.question(
+                self, 'Large export',
+                f'The export will have {data_rows:,} rows and '
+                f'{len(series_items) + 1:,} columns. Writing it can take '
+                'minutes, and the window waits until it is done.\n\nContinue?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
         ExportService.export_series_to_csv(
             series_items, path, timebase=timebase
         )
@@ -3646,6 +3759,7 @@ class MainWindow(QMainWindow):
         close_btn.clicked.connect(dlg.accept)
         layout.addWidget(close_btn)
         dlg.exec()
+        dlg.deleteLater()
 
     def show_about(self) -> None:
         """Show application details and the bundled third-party licence texts.
@@ -3657,6 +3771,7 @@ class MainWindow(QMainWindow):
         dialog = AboutDialog(self.app_name, self.version, self)
         dialog.surveyRequested.connect(self._take_survey)
         dialog.exec()
+        dialog.deleteLater()     # it holds every licence text
 
     def _on_worker_progress(self, message: str) -> None:
         self._log(message)
@@ -4199,3 +4314,13 @@ class MainWindow(QMainWindow):
     def _log(self, message: str) -> None:
         self.log_box.append(message)
         app_log.record(message)
+
+    def _log_missing_signals(self, keys: list[str]) -> None:
+        """Say which signals a batch of adds did not find: the first ones by
+        name, one per line as before, the rest counted in one line. A
+        configuration naming 20,000 missing signals wrote 20,000 lines and
+        held the window 6 s."""
+        for key in keys[:MISSING_SIGNALS_NAMED]:
+            self._log(f'Signal not found: {key}')
+        if len(keys) > MISSING_SIGNALS_NAMED:
+            self._log(f'Signal not found: {len(keys) - MISSING_SIGNALS_NAMED:,} more')

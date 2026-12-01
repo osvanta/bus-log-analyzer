@@ -316,3 +316,42 @@ def test_an_oversized_log_is_rotated(tmp_path):
     assert path == log
     assert (tmp_path / "crash.log.1").stat().st_size == MAX_BYTES + 1
     assert log.read_text(encoding="utf-8").startswith("Osvanta Bus Log Analyzer crash log.")
+
+
+def test_the_same_exception_is_written_three_times_at_most(tmp_path):
+    # An error raised at every redraw grew the log without end until the
+    # next start.
+    completed, log = _run(r"""
+def failing_redraw():
+    raise RuntimeError("raised at every redraw")
+
+for delay in range(10):
+    QTimer.singleShot(delay, failing_redraw)
+QTimer.singleShot(300, app.quit)
+app.exec()
+""", tmp_path / "crash.log")
+
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    assert log.count("RuntimeError: raised at every redraw") == 3
+    assert "the same exception is not written again this session" in log
+    assert log.rstrip().endswith("Session ended normally.")
+
+
+def test_a_full_log_says_so_once_and_still_ends_the_session(tmp_path):
+    completed, log = _run(r"""
+import gui.crash_log
+gui.crash_log.MAX_SESSION_BYTES = 3000
+
+def failing(number):
+    raise ValueError("a different error each time " + str(number) + " " + "x" * 200)
+
+for number in range(40):
+    QTimer.singleShot(number, lambda number=number: failing(number))
+QTimer.singleShot(300, app.quit)
+app.exec()
+""", tmp_path / "crash.log")
+
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    assert 3000 < len(log) < 6000
+    assert log.count("The log is full for this session") == 1
+    assert log.rstrip().endswith("Session ended normally.")

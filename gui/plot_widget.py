@@ -947,7 +947,8 @@ class _TickMenu(QMenu):
 
 def _value_range(values) -> tuple[float, float] | None:
     """
-    Smallest and largest of *values*, NaN ignored; None when there are none.
+    Smallest and largest of *values*, NaN and ±inf ignored; None when there
+    are none.
 
     The same answer as ``min``/``max`` over ``[v for v in values if v == v]``,
     in C and without a Python float per sample: for a signal of millions of
@@ -959,7 +960,19 @@ def _value_range(values) -> tuple[float, float] | None:
     low = np.fmin.reduce(arr)       # fmin/fmax skip NaN unless all are NaN
     if low != low:
         return None
-    return float(low), float(np.fmax.reduce(arr))
+    high = np.fmax.reduce(arr)
+    if np.isfinite(low) and np.isfinite(high):
+        return float(low), float(high)
+    # An infinite sample cannot be shown, and a range reaching it cannot be
+    # set ("Cannot set range [-inf, inf]"): the finite samples' range, a
+    # chunk at a time, so no temporary array is longer than one chunk.
+    spans = []
+    for start in range(0, arr.size, _RANGE_CHUNK):
+        chunk = arr[start:start + _RANGE_CHUNK]
+        finite = chunk[np.isfinite(chunk)]
+        if finite.size:
+            spans.append((float(finite.min()), float(finite.max())))
+    return _union_range(spans)
 
 
 def _window_range(timestamps, values, x_min: float, x_max: float):
@@ -1052,6 +1065,26 @@ def _step_points(x: np.ndarray, y: np.ndarray, connect: np.ndarray | None):
     return step_x, step_y, step_connect
 
 
+# Points a curve is drawn from when zoomed out past automatic down-sampling.
+_FAR_OUT_POINTS = 4096
+
+
+def _display_far_out(item, display):
+    """pyqtgraph's display dataset of *item* down-sampled to about
+    _FAR_OUT_POINTS points, whatever the view's width. The curve's own
+    settings are put back, so the next view change down-samples as usual."""
+    opts = item.opts
+    dataset = getattr(item, '_dataset', None)
+    size = len(dataset.x) if getattr(dataset, 'x', None) is not None else 0
+    auto, step = opts.get('autoDownsample'), opts.get('downsample')
+    opts['autoDownsample'] = False
+    opts['downsample'] = max(1, size // _FAR_OUT_POINTS)
+    try:
+        return display(item)
+    finally:
+        opts['autoDownsample'], opts['downsample'] = auto, step
+
+
 def _hook_display_dataset(curve: pg.PlotDataItem) -> None:
     """
     Wrap *curve*'s display step: trust what this panel checked of the data,
@@ -1093,7 +1126,14 @@ def _hook_display_dataset(curve: pg.PlotDataItem) -> None:
                 dataset.xAllFinite = True
             if known[3] and getattr(dataset, 'yAllFinite', True) is None:
                 dataset.yAllFinite = True
-        shown = display(item)
+        try:
+            shown = display(item)
+        except (ValueError, OverflowError):
+            # Zoomed out so far (a view 1e30 s wide) that the automatic
+            # down-sampling asks for more samples a point than an array can
+            # hold ("Maximum allowed dimension exceeded"). The whole curve
+            # is then a pixel or two wide: drawn from a fixed step instead.
+            shown = _display_far_out(item, display)
         if (
             shown is None or not getattr(item, '_step_lines', False)
             or len(shown.x) > _STEP_MAX_POINTS
@@ -1109,6 +1149,30 @@ def _hook_display_dataset(curve: pg.PlotDataItem) -> None:
         return cached[1]
 
     curve._getDisplayDataset = get_display_dataset
+
+
+# The widest a plot axis is set to by Fit: past it pyqtgraph's own
+# arithmetic overflows, and a range of ±1.7e308 left the axis at [nan, nan].
+_LARGEST_SHOWN = 1e300
+
+
+def _shown(low: float, high: float) -> tuple[float, float]:
+    """*low* to *high*, within ±_LARGEST_SHOWN."""
+    return (min(max(low, -_LARGEST_SHOWN), _LARGEST_SHOWN),
+            min(max(high, -_LARGEST_SHOWN), _LARGEST_SHOWN))
+
+
+def _padded(low: float, high: float) -> tuple[float, float]:
+    """*low* to *high* with 5 % of room above and below, as Fit shows a
+    range: a flat signal gets room around its value. A range so wide that
+    the room would not be a finite number is shown without it, and none
+    reaches past ±_LARGEST_SHOWN."""
+    low, high = _shown(low, high)
+    pad = (high - low) * 0.05 if low != high else (1.0 if low == 0 else abs(low) * 0.05)
+    padded = (low - pad, high + pad)
+    if all(np.isfinite(padded)) and padded[0] < padded[1]:
+        return padded
+    return (low, high) if low < high else (low - 1.0, high + 1.0)
 
 
 def _union_range(spans) -> tuple[float, float] | None:
@@ -4136,9 +4200,13 @@ class PlotPanel(QWidget):
 
     def refresh_decoded(self) -> None:
         """The decoded measurement changed: GPS tracks open take its signals,
-        those closed let go of the last one's until they open again."""
+        those closed let go of the last one's until they open again. Every
+        closed view lets go of the signals it was last given, which held the
+        last measurement in memory: it is given them again when it opens."""
         signals = None
         for key, view in self._xy_views.items():
+            if key not in self._xy_live:
+                view.set_signals([])
             if not isinstance(view, GPSView):
                 continue
             if key in self._xy_live:
@@ -4510,7 +4578,7 @@ class PlotPanel(QWidget):
         )
         if x_span is None:
             return
-        x_min, x_max = x_span
+        x_min, x_max = _shown(*x_span)
         if x_min == x_max:
             x_max += 1.0
         self._bring_cursors_into(x_min, x_max)
@@ -4530,9 +4598,7 @@ class PlotPanel(QWidget):
                     _value_range(self._items[key].series.values) for key in row_keys
                 )
                 if y_span is not None:
-                    y_min, y_max = y_span
-                    pad = (y_max - y_min) * 0.05 if y_min != y_max else (1.0 if y_min == 0 else abs(y_min) * 0.05)
-                    p.setYRange(y_min - pad, y_max + pad, padding=0)
+                    p.setYRange(*_padded(*y_span), padding=0)
         elif self._multi_axis:
             self.plot.setXRange(x_min, x_max, padding=0.02)
             # Geometry must be current before setYRange on floating ViewBoxes
@@ -4556,10 +4622,8 @@ class PlotPanel(QWidget):
                 else:
                     _vb_y[vb_id] = [y_min, y_max]
             for vb_id, (y_min, y_max) in _vb_y.items():
-                pad = (y_max - y_min) * 0.05 if y_min != y_max else (
-                    1.0 if y_min == 0 else abs(y_min) * 0.05)
                 _vb_obj[vb_id].disableAutoRange()
-                _vb_obj[vb_id].setYRange(y_min - pad, y_max + pad, padding=0)
+                _vb_obj[vb_id].setYRange(*_padded(y_min, y_max), padding=0)
         else:
             self.plot.setXRange(x_min, x_max, padding=0.02)
             y_span = _union_range(
@@ -4567,9 +4631,7 @@ class PlotPanel(QWidget):
                 if it.lane is None
             )
             if y_span is not None:
-                y_min, y_max = y_span
-                pad = (y_max - y_min) * 0.05 if y_min != y_max else (1.0 if y_min == 0 else abs(y_min) * 0.05)
-                self.plot.setYRange(y_min - pad, y_max + pad, padding=0)
+                self.plot.setYRange(*_padded(*y_span), padding=0)
 
     def zoom_to_time(self, t_start: float, t_end: float, margin: float = 0.5) -> None:
         """Zoom X to [t_start - margin, t_end + margin] and rescale Y to match."""
@@ -4664,13 +4726,7 @@ class PlotPanel(QWidget):
         def _y_range_for_visible(series, x_min: float, x_max: float):
             """Return (y_min, y_max, pad) for samples within [x_min, x_max]."""
             y_span = _window_range(series.timestamps, series.values, x_min, x_max)
-            if y_span is None:
-                return None
-            y_min, y_max = y_span
-            pad = (y_max - y_min) * 0.05 if y_min != y_max else (
-                1.0 if y_min == 0 else abs(y_min) * 0.05
-            )
-            return y_min - pad, y_max + pad
+            return None if y_span is None else _padded(*y_span)
 
         if self._stacked_mode:
             for i, row_keys in enumerate(self._stacked_row_keys):
@@ -4734,11 +4790,7 @@ class PlotPanel(QWidget):
                 for plotted in self._items.values() if plotted.lane is None
             )
             if y_span is not None:
-                y_min, y_max = y_span
-                pad = (y_max - y_min) * 0.05 if y_min != y_max else (
-                    1.0 if y_min == 0 else abs(y_min) * 0.05
-                )
-                self.plot.setYRange(y_min - pad, y_max + pad, padding=0)
+                self.plot.setYRange(*_padded(*y_span), padding=0)
 
     # A box narrower or flatter than this, in pixels, is a slip of the mouse
     # and zooms nowhere.
@@ -5326,6 +5378,8 @@ class PlotPanel(QWidget):
     def clear_all(self) -> None:
         self._push_undo()
         self._items.clear()
+        if self.xy_view_active():
+            self._fill_xy()   # open views let go of the signals cleared
         self.set_events([])   # they belong to the measurement being cleared
         # Markers stay: they mark times of the measurement, not signals, and a
         # configuration sets them before its Decode clears the plot.

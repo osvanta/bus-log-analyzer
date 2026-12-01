@@ -174,23 +174,32 @@ def parse_bins(text: str) -> float | list[float] | None:
     return edges
 
 
+# The most bins one axis gets, however narrow the width asked for.
+MOST_BINS = 10_000
+
+
 def edges_for(values: np.ndarray, bins: float | list[float] | None,
-              target: int = AUTO_BINS) -> np.ndarray:
+              target: int = AUTO_BINS, most: int = MOST_BINS) -> np.ndarray:
     """Bin edges covering *values*: automatic (None, about *target* bins),
-    a width, or as listed."""
-    return _edges(values, bins, target)
+    a width, or as listed; at most *most* bins either way."""
+    return _edges(values, bins, target, most)
 
 
 def _edges(values: np.ndarray, bins: float | list[float] | None,
-           target: int = AUTO_BINS) -> np.ndarray:
+           target: int = AUTO_BINS, most: int = MOST_BINS) -> np.ndarray:
     if isinstance(bins, list):
-        return np.asarray(bins, dtype=np.float64)
+        edges = np.asarray(bins, dtype=np.float64)
+        if edges.size > most + 1:
+            # Every n-th edge, the last one kept: listed edges are sorted.
+            step = math.ceil((edges.size - 1) / most)
+            edges = np.append(edges[:-1:step], edges[-1])
+        return edges
     low, high = float(values.min()), float(values.max())
     width = float(bins) if bins else nice_width(low, high, target)
     start = math.floor(low / width) * width
     count = max(int(math.floor((high - start) / width)) + 1, 1)
     # Too many bars would draw as a smear and cost memory; widen instead.
-    while count > 10_000:
+    while count > most:
         width *= 2
         start = math.floor(low / width) * width
         count = max(int(math.floor((high - start) / width)) + 1, 1)
