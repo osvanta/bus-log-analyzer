@@ -895,3 +895,99 @@ def test_a_layouts_own_window_leaves_the_tab_as_described(area, qapp):
     _settle(qapp)
     assert area.is_floating('trace')
     assert area.describe()['tree'] == layout['tree']
+
+
+# ── Back along the foot of several places ────────────────────────────────
+
+
+def _one(key):
+    return ((key,), key)
+
+
+#: The time plot, the Table beside it and the XY plot right of both, with
+#: the CAN Trace along the foot of all three: a plot tab with every view open.
+_FOOT_OF_ALL = ('column', (('row', (_one('plot'), _one('table'), _one('xy'))), _one('trace')))
+
+
+def _trace_along_the_foot(area, qapp):
+    _panel(area, 'plot', closable=False, floatable=False)
+    _panel(area, 'table', home={'beside': 'plot', 'side': 'right', 'share': 0.3})
+    _panel(area, 'xy', home={'edge': 'right', 'share': 0.3})
+    _panel(area, 'trace', home={'edge': 'bottom', 'share': 0.38})
+    for key in ('table', 'xy', 'trace'):
+        area.open_panel(key)
+    _settle(qapp)
+    tree = area.describe()['tree']
+    assert _shape(tree) == _FOOT_OF_ALL
+    return tree
+
+
+def _as_before(area, before):
+    tree = area.describe()['tree']
+    assert _shape(tree) == _shape(before)
+    for now, then in zip(_all_sizes(tree), _all_sizes(before)):
+        assert abs(now - then) < 0.02
+
+
+def test_a_panel_along_the_foot_of_several_docks_back_along_all_of_them(area, qapp):
+    before = _trace_along_the_foot(area, qapp)
+    area.float_panel('trace')
+    _settle(qapp)
+    assert area.is_floating('trace')
+    area.dock('trace')
+    _settle(qapp)
+    _as_before(area, before)          # not under the time plot alone
+
+
+def test_a_panel_along_the_foot_of_several_opens_again_along_all_of_them(area, qapp):
+    before = _trace_along_the_foot(area, qapp)
+    area.close_panel('trace', user=True)
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, before)
+    area.close_panel('trace', user=True)
+    assert area.reopen_last() == 'trace'
+    _settle(qapp)
+    _as_before(area, before)
+
+
+def test_a_panel_under_some_places_of_a_row_docks_back_under_those_only(area, qapp):
+    # The Trace under the time plot and the Table, the XY plot beside all
+    # of them, the whole height of the tab.
+    for key in ('plot', 'table', 'xy', 'trace'):
+        _panel(area, key, closable=key != 'plot', home={'edge': 'right'})
+    area.restore_layout({'tree': {'split': 'row', 'sizes': [0.7, 0.3], 'children': [
+        {'split': 'column', 'sizes': [0.62, 0.38], 'children': [
+            {'split': 'row', 'sizes': [0.6, 0.4], 'children': [
+                {'panels': ['plot'], 'current': 'plot'},
+                {'panels': ['table'], 'current': 'table'}]},
+            {'panels': ['trace'], 'current': 'trace'}]},
+        {'panels': ['xy'], 'current': 'xy'}]}})
+    _settle(qapp)
+    before = area.describe()['tree']
+    area.float_panel('trace')
+    _settle(qapp)
+    area.dock('trace')
+    _settle(qapp)
+    _as_before(area, before)          # not under the time plot alone, nor under the XY plot
+    area.close_panel('trace', user=True)
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, before)
+
+
+def test_a_panel_named_in_a_layout_but_added_later_goes_along_the_foot_of_all(area, qapp):
+    for key in ('plot', 'table', 'xy'):
+        _panel(area, key, closable=key != 'plot', home={'edge': 'right'})
+    layout = {'tree': {'split': 'column', 'sizes': [0.62, 0.38], 'children': [
+        {'split': 'row', 'sizes': [0.4, 0.3, 0.3], 'children': [
+            {'panels': ['plot'], 'current': 'plot'},
+            {'panels': ['table'], 'current': 'table'},
+            {'panels': ['xy'], 'current': 'xy'}]},
+        {'panels': ['trace'], 'current': 'trace'}]}}
+    area.restore_layout(layout)
+    _settle(qapp)
+    _panel(area, 'trace', home={'edge': 'right'})     # the Trace comes after decode
+    area.open_panel('trace')
+    _settle(qapp)
+    _as_before(area, layout['tree'])
