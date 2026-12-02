@@ -352,6 +352,8 @@ app.exec()
 """, tmp_path / "crash.log")
 
     assert completed.returncode == 0, completed.stderr[-4000:]
-    assert 3000 < len(log) < 6000
+    # How near the cap the log comes depends on each traceback's length, and
+    # so on the platform's paths: on Linux it stops further short of it.
+    assert 2000 < len(log) < 6000
     assert log.count("The log is full for this session") == 1
     assert log.rstrip().endswith("Session ended normally.")

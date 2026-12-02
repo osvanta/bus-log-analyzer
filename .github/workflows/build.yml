@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# The release files carry the tag in their names. A run started by hand from a
+# branch has no tag, and a branch name may hold a slash, so its files take the
+# run's number instead.
+env:
+  RELEASE_NAME: ${{ github.ref_type == 'tag' && github.ref_name || format('run{0}', github.run_number) }}
+
 # Actions are pinned to a commit, not a tag: a tag can be moved to other code,
 # a commit cannot. The comment names the release; Dependabot updates both
 # (.github/dependabot.yml).
@@ -98,7 +104,7 @@ jobs:
       - name: Zip dist folder
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_NAME
           $zipName = "BusLogAnalyzer_${tag}_Windows.zip"
           Compress-Archive -Path "dist\BusLogAnalyzer\*" -DestinationPath $zipName
           Write-Host "Created: $zipName"
@@ -111,7 +117,7 @@ jobs:
       - name: Software bill of materials
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_NAME
           $python = (Get-Command python).Source
           python -m venv "$env:RUNNER_TEMP\sbom"
           & "$env:RUNNER_TEMP\sbom\Scripts\python.exe" -m pip install --quiet cyclonedx-bom==7.5.0
@@ -126,13 +132,15 @@ jobs:
           Write-Host "Created: $sbom"
 
       # sha256sum format ("<hash>  <file>", LF line ends), so `sha256sum -c`
-      # checks it; on Windows, Get-FileHash prints the same hash.
+      # checks it; on Windows, Get-FileHash prints the same hash. The release
+      # job adds the Linux build's line to this file.
       - name: Checksums
         shell: pwsh
         run: |
-          $files = Get-ChildItem "BusLogAnalyzer_${{ github.ref_name }}_*" | Where-Object Name -notlike '*_SHA256SUMS.txt'
+          $tag = $env:RELEASE_NAME
+          $files = Get-ChildItem "BusLogAnalyzer_${tag}_*" | Where-Object Name -notlike '*_SHA256SUMS.txt'
           $lines = foreach ($f in $files) { "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name }
-          [IO.File]::WriteAllText("$PWD\BusLogAnalyzer_${{ github.ref_name }}_SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          [IO.File]::WriteAllText("$PWD\BusLogAnalyzer_${tag}_SHA256SUMS.txt", ($lines -join "`n") + "`n")
           $lines
 
       - name: Keep the release files for the release job
@@ -145,28 +153,155 @@ jobs:
             BusLogAnalyzer_*_SHA256SUMS.txt
           if-no-files-found: error
 
-  # workflow_dispatch from a branch has no tag — build and zip still run
-  # as a smoke test, but nothing gets published.
+  # Linux runs on ubuntu-22.04 on purpose. The build bundles Python and Qt but
+  # not glibc, so the runner's glibc (2.35) is the oldest a user's Linux may
+  # have: Ubuntu 22.04, Debian 12 or newer. GitHub retires this runner image in
+  # April 2027 and may switch it off for a few hours on set days before then;
+  # a run that lands in such a window fails and only needs a re-run. To keep
+  # the same floor afterwards, run these jobs in an `ubuntu:22.04` container
+  # rather than on a newer runner.
+  #
+  # The apt line gives Qt the libraries its `offscreen` and `xcb` platforms
+  # load. The build bundles the xcb ones, so a user's desktop needs none of
+  # them installed; the names are 22.04's (`libglib2.0-0`, not `libglib2.0-0t64`).
+  test-linux:
+    name: Tests (Linux)
+    runs-on: ubuntu-22.04
+    env:
+      OSVANTA_STRICT_FIXTURES: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Qt's system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 \
+            libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libglib2.0-0 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xinerama0 libxcb-xkb1
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements-release.txt
+          pip install -r requirements-dev.txt
+
+      - name: Run test suite
+        run: python -m pytest tests/ -q --tb=short -rs
+
+  build-linux:
+    name: Build on Linux
+    runs-on: ubuntu-22.04
+    needs: test-linux
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Check version consistency
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            python tools/check_version_consistency.py "$GITHUB_REF_NAME"
+          else
+            python tools/check_version_consistency.py
+          fi
+
+      - name: Install Qt's system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 \
+            libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libglib2.0-0 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xinerama0 libxcb-xkb1
+
+      # The same hash-checked versions as the Windows build; the file holds the
+      # Linux wheels' hashes too.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements-release.txt
+
+      - name: Build the portable folder
+        run: python -m PyInstaller BusLogAnalyzer.spec --noconfirm
+
+      # libxcb-cursor is the library a stock Ubuntu desktop lacks and Qt's xcb
+      # platform needs: without it in the folder the application would not start.
+      - name: Verify build output
+        run: |
+          test -x dist/BusLogAnalyzer/BusLogAnalyzer
+          test -x dist/BusLogAnalyzer/appdebugger
+          test -f dist/BusLogAnalyzer/_internal/libxcb-cursor.so.0
+          echo "Build succeeded."
+
+      # tar keeps the executable bits that a zip would lose.
+      - name: Pack dist folder
+        run: |
+          archive="BusLogAnalyzer_${RELEASE_NAME}_Linux_x86_64.tar.gz"
+          tar -C dist -czf "$archive" BusLogAnalyzer
+          sha256sum "$archive" > "BusLogAnalyzer_${RELEASE_NAME}_Linux_SHA256SUMS.txt"
+          cat "BusLogAnalyzer_${RELEASE_NAME}_Linux_SHA256SUMS.txt"
+
+      - name: Keep the release files for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-files-linux
+          path: |
+            BusLogAnalyzer_*_Linux_x86_64.tar.gz
+            BusLogAnalyzer_*_Linux_SHA256SUMS.txt
+          if-no-files-found: error
+
+  # A run started by hand from a branch builds both, gathers the files and
+  # checks their hashes as a tag would, but publishes nothing.
   release:
     name: Publish the release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     # The one job that can write to the repository: it publishes the files the
-    # build job made, and runs no code from the repository.
+    # build jobs made, and runs no code from the repository.
     permissions:
       contents: write
     steps:
-      - name: Fetch the release files
+      - name: Fetch the Windows files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: release-files
 
+      - name: Fetch the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-files-linux
+
+      # One checksum file for every download, checked against the files
+      # before anything is published.
+      - name: One checksum file
+        run: |
+          sums="BusLogAnalyzer_${RELEASE_NAME}_SHA256SUMS.txt"
+          cat "BusLogAnalyzer_${RELEASE_NAME}_Linux_SHA256SUMS.txt" >> "$sums"
+          rm "BusLogAnalyzer_${RELEASE_NAME}_Linux_SHA256SUMS.txt"
+          cat "$sums"
+          sha256sum -c "$sums"
+
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
         with:
           files: |
             BusLogAnalyzer_*_Windows.zip
+            BusLogAnalyzer_*_Linux_x86_64.tar.gz
             BusLogAnalyzer_*_sbom.cdx.json
             BusLogAnalyzer_*_SHA256SUMS.txt
           generate_release_notes: false
@@ -174,17 +309,24 @@ jobs:
             ## Osvanta Bus Log Analyzer ${{ github.ref_name }}
 
             ### Installation
+            **Windows:**
             1. Download `BusLogAnalyzer_${{ github.ref_name }}_Windows.zip`
             2. Unzip anywhere
             3. Run `BusLogAnalyzer.exe` — no Python installation required
 
             > ⚠️ This release is unsigned. Windows may show a SmartScreen warning — click **More info → Run anyway**.
 
+            **Linux (x86_64):**
+            1. Download `BusLogAnalyzer_${{ github.ref_name }}_Linux_x86_64.tar.gz`
+            2. Unpack it anywhere: `tar xzf BusLogAnalyzer_${{ github.ref_name }}_Linux_x86_64.tar.gz`
+            3. Run `BusLogAnalyzer/BusLogAnalyzer` — no Python installation required
+
             ### Check the download
             `BusLogAnalyzer_${{ github.ref_name }}_SHA256SUMS.txt` holds the SHA-256 of each file. In PowerShell:
-            `Get-FileHash BusLogAnalyzer_${{ github.ref_name }}_Windows.zip` must print the same hash.
+            `Get-FileHash BusLogAnalyzer_${{ github.ref_name }}_Windows.zip` must print the same hash. On Linux:
+            `sha256sum -c --ignore-missing BusLogAnalyzer_${{ github.ref_name }}_SHA256SUMS.txt` checks every file downloaded.
 
-            `BusLogAnalyzer_${{ github.ref_name }}_sbom.cdx.json` is the software bill of materials (CycloneDX): every package the release was built with, and its version.
+            `BusLogAnalyzer_${{ github.ref_name }}_sbom.cdx.json` is the software bill of materials (CycloneDX): every package the release was built with, and its version. Both builds use the same Python packages.
 
             ### Supported formats
             | Measurement | Content | Database |
@@ -196,6 +338,7 @@ jobs:
 
             ### Requirements
             - Windows 10 or later (64-bit)
+            - Linux: x86_64 with a graphical desktop and glibc 2.35 or later (Ubuntu 22.04, Debian 12 or newer)
 
             ### Getting started
             - [User guide](https://osvanta.com/products/bus-log-analyzer/help/) — also **Help ▸ Getting started** (F1) in the application
