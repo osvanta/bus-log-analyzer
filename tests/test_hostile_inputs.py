@@ -574,3 +574,69 @@ def test_a_signal_with_no_finite_value_draws_without_crashing(qapp, raised):
         panel.close()
         panel.deleteLater()
         qapp.processEvents()
+
+
+def test_an_error_while_drawing_part_of_a_curve_never_leaves_the_paint(qapp, raised, monkeypatch):
+    # An error let out of a Qt paint override ended the application with an
+    # access violation (release test, December 2026): the curve is drawn
+    # whole by pyqtgraph's own paint instead, which reports and skips it.
+    import gui.plot_painting as plot_painting
+    from gui.plot_widget import PlotPanel
+
+    def broken(*_args):
+        raise IndexError('a connect mask of another length')
+
+    monkeypatch.setattr(plot_painting, '_paint_part', broken)
+    t = np.linspace(0.0, 10.0, 2000)
+    panel = PlotPanel()
+    panel.resize(800, 500)
+    panel.show()
+    panel.add_series('S', _series('S', t, np.sin(t)))
+    try:
+        panel.fit_to_window()
+        qapp.processEvents()
+        panel.repaint()
+        panel.grab()
+        assert raised == []
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
+def test_far_zoom_then_multi_axis_with_random_bits_draws(qapp, window, raised, tmp_path):
+    # The release test's sequence that ended the application: a decoded MF4
+    # of random bit patterns beside another signal; plot, zoom out past any
+    # measurement, clear, then Multi-Axis. This file does not bring the
+    # crash back without the fix (the break-test file did); the test above
+    # holds the fix itself. This one keeps the sequence working end to end.
+    from asammdf import MDF, Signal
+    rng = np.random.default_rng(3)
+    t = np.arange(200_000) * 0.001
+    bits = np.frombuffer(rng.bytes(8 * t.size), dtype=np.float64).copy()   # either sign
+    path = tmp_path / 'wild.mf4'
+    mdf = MDF(version='4.10')
+    mdf.append([Signal(np.full(t.size, 5e-324), t, name='Tiny'),
+                Signal(bits, t, name='Bits')], comment='')
+    mdf.save(path, overwrite=True)
+    mdf.close()
+    window.resize(1400, 850)
+    window.show()
+    window.measurement_path = window.blf_path = str(path)
+    window.load_data()
+    deadline = time.monotonic() + 60
+    while window._thread is not None and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    keys = sorted(window.store.all_keys())
+    for mode in ('normal', 'multi_axis'):
+        window.clear_plot()
+        window._set_plot_type(mode)
+        window.add_signals_to_plot(keys)
+        window.plot_panel.fit_to_window()
+        qapp.processEvents()
+        window.plot_panel.grab()
+        window.plot_panel.show_time_range(-1e31, 1e31)
+        qapp.processEvents()
+        window.plot_panel.grab()
+    assert raised == []
