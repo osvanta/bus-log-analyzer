@@ -44,6 +44,10 @@ def save_formula_library(
     Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+# A library of a thousand formulas is well under a megabyte.
+_MAX_LIBRARY_BYTES = 64 * 1024 * 1024
+
+
 def load_formula_library(path: str | Path) -> FormulaLibraryLoadResult:
     """Permissively read a formula library file OR an application config file.
 
@@ -53,14 +57,26 @@ def load_formula_library(path: str | Path) -> FormulaLibraryLoadResult:
     straight out of a saved configuration without loading it in full.
     """
     try:
-        raw_text = Path(path).read_text(encoding="utf-8")
+        size = Path(path).stat().st_size
+        if size > _MAX_LIBRARY_BYTES:
+            raise CalculatedSignalError(
+                f"Formula library file is too large ({size / 2**20:,.0f} MB; "
+                f"at most {_MAX_LIBRARY_BYTES // 2**20} MB)")
+        # A byte order mark, as some editors write, is not part of the JSON.
+        raw_text = Path(path).read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise CalculatedSignalError(f"Could not read formula library file: {exc}") from None
+    except UnicodeDecodeError:
+        raise CalculatedSignalError(
+            "Formula library file is not UTF-8 text: save it as JSON in UTF-8"
+        ) from None
 
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise CalculatedSignalError(f"Formula library file is not valid JSON: {exc}") from None
+    except RecursionError:
+        raise CalculatedSignalError("Formula library file is nested too deeply") from None
 
     if not isinstance(data, dict):
         raise CalculatedSignalError("Formula library file must contain a JSON object")

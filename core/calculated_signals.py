@@ -480,12 +480,18 @@ def parse_formula(
         )
     try:
         parsed = ast.parse(normalized, mode="eval")
+        permitted_names = set(tokens_by_reference.values())
+        _FormulaValidator(permitted_names).visit(parsed)
     except SyntaxError as exc:
         detail = exc.msg or "invalid syntax"
         raise CalculatedSignalError(f"Invalid formula: {detail}") from None
-
-    permitted_names = set(tokens_by_reference.values())
-    _FormulaValidator(permitted_names).visit(parsed)
+    except (RecursionError, MemoryError):
+        # Thousands of terms in one formula nest deeper than Python reads or
+        # walks (break test, November 2026): refused like any bad formula.
+        raise CalculatedSignalError(
+            "The formula is too long or nested too deeply: split it into "
+            "several calculated signals"
+        ) from None
 
     if available_keys is not None:
         available = set(available_keys)

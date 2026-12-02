@@ -31,6 +31,9 @@ from core.gps_track import EARTH_RADIUS
 MAX_LAT = 85.0511287798066
 #: Tile images the view can draw.
 RASTER_FORMATS = frozenset({'png', 'jpg', 'webp'})
+# The deepest zoom level read: web maps stop near 22, and 2**30 tiles a side
+# is still a whole number Python counts with ease.
+MAX_ZOOM = 30
 _FORMAT_NAMES = {'png': 'png', 'jpg': 'jpg', 'jpeg': 'jpg', 'webp': 'webp',
                  'pbf': 'pbf', 'mvt': 'pbf'}
 _TAGS = re.compile(r'<[^>]*>')
@@ -117,6 +120,10 @@ def _number_list(text: str, count: int) -> list[float] | None:
     return values
 
 
+def _is_zoom(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_ZOOM
+
+
 def _connect(path: str):
     """The file opened for reading only: never created, never written."""
     import sqlite3
@@ -156,6 +163,11 @@ class MapFile:
         except MapFileError:
             self.close()
             raise
+        except (TypeError, ValueError, OverflowError) as error:
+            # A tile column or row that is not a whole number, as a damaged or
+            # hand-made file may hold.
+            self.close()
+            raise MapFileError('it is not an MBTiles map file') from error
 
     def _read_header(self) -> None:
         import sqlite3
@@ -186,6 +198,9 @@ class MapFile:
         self._tms = meta.get('scheme', 'tms').strip().lower() != 'xyz'
         low, high = self._db.execute(
             'SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles').fetchone()
+        if not (_is_zoom(low) and _is_zoom(high)):
+            # A zoom of -1 or 2000 opened, then failed at every redraw.
+            raise MapFileError(f'its zoom levels are not whole numbers from 0 to {MAX_ZOOM}')
         self.minzoom, self.maxzoom = int(low), int(high)
         self.bounds = self._bounds(meta.get('bounds', ''))
         self.title = plain_text(meta.get('name', '')) or self.name

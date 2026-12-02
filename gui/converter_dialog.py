@@ -17,7 +17,8 @@ from pathlib import Path
 from PySide6.QtCore import QSignalBlocker, QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QPushButton, QVBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton,
+    QVBoxLayout,
 )
 
 from core.converter import (
@@ -452,7 +453,13 @@ class ConverterDialog(QDialog):
     def pick_signals(self) -> None:
         if self._kind() != 'mdf':
             return
-        picker = SignalPicker(list_signals(self.inputs()[0]), self.keep, self,
+        try:
+            signals = list_signals(self.inputs()[0])
+        except Exception as exc:     # a damaged file: asammdf raises many kinds
+            QMessageBox.warning(self, 'Choose signals',
+                                f'The signals of {self.inputs()[0].name} cannot be read: {exc}')
+            return
+        picker = SignalPicker(signals, self.keep, self,
                               settings_path=self._settings_path)
         if picker.exec():
             self.keep = picker.chosen()

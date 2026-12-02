@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui import release_test
+from gui.user_settings import write_json
 
 SURVEY_URL = (
     'https://forms.office.com/Pages/ResponsePage.aspx?id='
@@ -118,7 +119,7 @@ def save_survey_state(path: Path, state: SurveyState) -> None:
     if not isinstance(settings, dict):
         settings = {}
     settings[_SETTINGS_KEY] = {'starts': state.starts, 'answer': state.answer}
-    path.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+    write_json(path, settings)
 
 
 def count_start(path: Path) -> SurveyState:

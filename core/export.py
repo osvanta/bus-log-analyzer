@@ -32,6 +32,20 @@ _MAX_GRID_POINTS = 5_000_000
 
 _TIME_HEADER = "Time"
 
+# A text cell starting with one of these is a formula to a spreadsheet. Value
+# table labels and signal names come from the measurement and its database,
+# which someone else may have written: such a cell is written as text.
+_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_text(value):
+    """*value* for a CSV cell: text a spreadsheet would run as a formula
+    gets a leading apostrophe, which Excel shows as text; numbers are left
+    as they are."""
+    if isinstance(value, str) and value.startswith(_FORMULA_STARTS):
+        return "'" + value
+    return value
+
 
 @dataclass(frozen=True, slots=True)
 class ExportTimebase:
@@ -223,6 +237,12 @@ def _iter_wide_rows(
         yield row
 
 
+def _text_cell(cell):
+    """*cell*, an openpyxl cell, marked as text whatever its value starts with."""
+    cell.data_type = "s"
+    return cell
+
+
 def _col_letter(index_zero_based: int) -> str:
     """Excel column letter for a 0-based column index (0->A, 26->AA, ...)."""
     n = index_zero_based + 1
@@ -297,9 +317,10 @@ class ExportService:
         path = Path(path)
         with path.open("w", newline="", encoding="utf-8") as csvfile:
             writer = csv.writer(csvfile)
-            writer.writerow([_TIME_HEADER, *_column_headers(series_items)])
+            writer.writerow(
+                [_TIME_HEADER, *(_csv_text(name) for name in _column_headers(series_items))])
             for row in _iter_wide_rows(series_items, grid, blank=""):
-                writer.writerow(row)
+                writer.writerow([_csv_text(cell) for cell in row])
 
     @staticmethod
     def export_series_to_excel(
@@ -320,6 +341,16 @@ class ExportService:
         never be produced.
         """
         from openpyxl import Workbook
+        from openpyxl.cell import WriteOnlyCell
+
+        def text_cells(row: list) -> list:
+            # openpyxl stores any text starting with "=" as a formula: such
+            # a label or name is written as the text it is.
+            return [
+                cell if not (isinstance(cell, str) and cell.startswith("="))
+                else _text_cell(WriteOnlyCell(ws, value=cell))
+                for cell in row
+            ]
 
         hard_cap = EXCEL_MAX_ROWS - 1  # reserve one row for the header
         cap = hard_cap if max_data_rows is None else min(max_data_rows, hard_cap)
@@ -338,10 +369,10 @@ class ExportService:
         ws.freeze_panes = "A2"
 
         header = [_TIME_HEADER, *_column_headers(series_items)]
-        ws.append(header)
+        ws.append(text_cells(header))
         written_rows = 1  # header
         for row in _iter_wide_rows(series_items, grid, blank=None, max_rows=cap):
-            ws.append(row)
+            ws.append(text_cells(row))
             written_rows += 1
 
         last_col = _col_letter(len(header) - 1)

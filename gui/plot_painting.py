@@ -527,8 +527,13 @@ def _paint_part(curve: pg.PlotCurveItem, painter: QPainter, widget) -> bool:
 def _paint_exposed(curve: pg.PlotCurveItem, painter: QPainter, opt, widget) -> None:
     try:
         done = _paint_part(curve, painter, widget)
-    except (AttributeError, KeyError, TypeError):
-        done = False                    # pyqtgraph changed inside: draw it all
+    except Exception:
+        # pyqtgraph changed inside, or its data does not add up for a frame
+        # (just after a change of plot mode, a connect mask of the length the
+        # curve had before): drawn whole by pyqtgraph's own paint, which
+        # reports such an error and skips the frame. An error let out of a
+        # paint override ended the application (release test, December 2026).
+        done = False
     if not done:
         pg.PlotCurveItem.paint(curve, painter, opt, widget)
 

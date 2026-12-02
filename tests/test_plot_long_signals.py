@@ -14,6 +14,7 @@ the old answers and the panel's heap to a bound.
 """
 from __future__ import annotations
 
+import math
 import tracemalloc
 
 import numpy as np
@@ -30,13 +31,16 @@ from gui.plot_widget import (
 )
 
 
+# The list each replaced, but for ±inf: since December 2026 a range is that
+# of the finite samples, as no axis can be set to an infinite one.
 def _old_value_range(values):
-    vals = [v for v in values if v == v]
+    vals = [v for v in values if math.isfinite(v)]
     return (min(vals), max(vals)) if vals else None
 
 
 def _old_window_range(ts, vs, x_min, x_max):
-    vals = [float(v) for t, v in zip(ts, vs) if x_min <= float(t) <= x_max and v == v]
+    vals = [float(v) for t, v in zip(ts, vs)
+            if x_min <= float(t) <= x_max and math.isfinite(v)]
     return (min(vals), max(vals)) if vals else None
 
 
@@ -63,6 +67,8 @@ def test_value_range_matches_the_list_it_replaced(chunk):
     assert _value_range(ts) == _old_value_range(ts)
     assert _value_range(np.full(5, np.nan)) is None
     assert _value_range(np.empty(0)) is None
+    assert _value_range(np.array([np.inf, -np.inf, np.nan])) is None
+    assert _value_range(np.array([np.inf, 2.0, -np.inf, -1.0])) == (-1.0, 2.0)
 
 
 @pytest.mark.parametrize("window", [(0, 100), (20, 30), (35, 36), (-5, 0.1), (200, 300)])

@@ -63,6 +63,11 @@ FREEZE_SECONDS = 20.0
 MAX_BYTES = 1_000_000
 # Warnings that embed addresses are all distinct; cap them per session.
 MAX_DISTINCT_WARNINGS = 50
+# What one session writes, a fatal error and its stacks always excepted: an
+# error raised at every redraw grew the log without end until the next start.
+MAX_SESSION_BYTES = 4_000_000
+# The same uncaught exception, or Qt critical message, written this often.
+MAX_REPEATS = 3
 
 _PREAMBLE = (
     'Osvanta Bus Log Analyzer crash log.\n'
@@ -142,6 +147,9 @@ class CrashLog(QObject):
         super().__init__(app)
         self._lock = threading.Lock()
         self._seen_warnings: set[str] = set()
+        self._written = 0
+        self._full = False
+        self._repeats: dict[str, int] = {}
         self._freeze_seconds = freeze_seconds
         self.path, self._file = self._open(path or default_log_path())
         self._write(
@@ -192,11 +200,19 @@ class CrashLog(QObject):
             return candidate, handle
         raise OSError(f'Cannot open a crash log at {path} or in the temp folder')
 
-    def _write(self, text: str) -> None:
+    def _write(self, text: str, always: bool = False) -> None:
         # A timeout, never a deadlock: a fatal message must not wait forever
         # on a thread that died holding the lock.
         locked = self._lock.acquire(timeout=2)
         try:
+            if not always:
+                if self._full:
+                    return
+                if self._written + len(text) > MAX_SESSION_BYTES:
+                    self._full = True
+                    text = (f'{time.strftime("%H:%M:%S")} The log is full for this session: '
+                            'only a fatal error is written from here on.\n')
+            self._written += len(text)
             self._file.write(text)
             self._file.flush()
         except (OSError, ValueError):
@@ -206,7 +222,7 @@ class CrashLog(QObject):
                 self._lock.release()
 
     def _dump_all_threads(self) -> None:
-        self._write('Python stacks of all threads (most recent call first):\n')
+        self._write('Python stacks of all threads (most recent call first):\n', always=True)
         try:
             faulthandler.dump_traceback(file=self._file, all_threads=True)
         except (OSError, ValueError):
@@ -215,10 +231,12 @@ class CrashLog(QObject):
     def _on_qt_message(self, mode, context, message: str) -> None:
         stamp = time.strftime('%H:%M:%S')
         if mode == QtMsgType.QtFatalMsg:
-            self._write(f'{stamp} Qt fatal error, the application is terminated: {message}\n')
+            self._write(f'{stamp} Qt fatal error, the application is terminated: {message}\n',
+                        always=True)
             self._dump_all_threads()
         elif mode == QtMsgType.QtCriticalMsg:
-            self._write(f'{stamp} Qt critical: {message}\n{self._raised_from()}')
+            if self._again(f'Qt critical: {message}'):
+                self._write(f'{stamp} Qt critical: {message}\n{self._raised_from()}')
         elif (mode == QtMsgType.QtWarningMsg
               and message not in self._seen_warnings
               and len(self._seen_warnings) < MAX_DISTINCT_WARNINGS):
@@ -247,10 +265,23 @@ class CrashLog(QObject):
             f'  {line}\n' for frame in frames for line in frame.rstrip('\n').split('\n')
         )
 
+    def _again(self, what: str) -> bool:
+        """Whether *what* is still to be written: the first MAX_REPEATS times
+        it happens, the last of them saying no more follow."""
+        seen = self._repeats.get(what, 0) + 1
+        if len(self._repeats) < 1000 or what in self._repeats:
+            self._repeats[what] = seen
+        return seen <= MAX_REPEATS
+
     def _write_exception(self, where: str, exc_type, exc, tb) -> None:
+        text = ''.join(traceback.format_exception(exc_type, exc, tb))
+        if not self._again(text):
+            return
+        last = self._repeats.get(text) == MAX_REPEATS
         self._write(
-            f'{time.strftime("%H:%M:%S")} Uncaught exception in {where}:\n'
-            + ''.join(traceback.format_exception(exc_type, exc, tb))
+            f'{time.strftime("%H:%M:%S")} Uncaught exception in {where}:\n' + text
+            + ('  (written 3 times; the same exception is not written again this session)\n'
+               if last else '')
         )
 
     def _on_exception(self, exc_type, exc, tb) -> None:
@@ -320,10 +351,10 @@ class CrashLog(QObject):
             self._write(
                 f'{stamp} Shutting down with {running} thread(s) still '
                 'running. Qt ends the application with a fatal error when '
-                'their window destroys them.\n'
+                'their window destroys them.\n', always=True
             )
         else:
-            self._write(f'{stamp} Session ended normally.\n')
+            self._write(f'{stamp} Session ended normally.\n', always=True)
 
     @staticmethod
     def _running_window_threads() -> int:
