@@ -89,7 +89,10 @@ MDF and CSV content is detected automatically. The Database Manager assigns a DB
 
 ### Portable release
 
-Download the latest Windows ZIP from [Releases](https://github.com/osvanta/bus-log-analyzer/releases), extract it, and run `BusLogAnalyzer.exe`. No installer or Python installation is required.
+Download the latest release from [Releases](https://github.com/osvanta/bus-log-analyzer/releases). No installer or Python installation is required.
+
+- **Windows:** extract the Windows ZIP and run `BusLogAnalyzer.exe`.
+- **Linux (x86_64, glibc 2.35 or later — Ubuntu 22.04, Debian 12 or newer):** unpack the `.tar.gz` with `tar xzf` and run `BusLogAnalyzer/BusLogAnalyzer`.
 
 ### From source
 

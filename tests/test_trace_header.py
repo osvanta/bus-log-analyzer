@@ -495,6 +495,11 @@ def test_filter_opens_under_its_button_while_it_is_shown(trace, qapp, monkeypatc
     popup.close()
 
 
+def _unfolded_header(trace) -> int:
+    """The width the Trace's header row needs with nothing folded."""
+    return trace._row_needs(0, trace.search_room()[1])
+
+
 @pytest.fixture()
 def window(qapp, monkeypatch, tmp_path):
     from types import SimpleNamespace
@@ -528,7 +533,9 @@ def window(qapp, monkeypatch, tmp_path):
 def test_a_view_beside_the_trace_can_be_widened_over_it(window, qapp, kind):
     """The owner's case: the Trace along the plot's foot, a view on the
     right; the gutter between them would not move left of the Trace's
-    least width, 589 px on the owner's screen."""
+    least width, 589 px on the owner's screen: what its header needed
+    with nothing folded. Measured against that, in the same fonts and
+    style, the check holds on Windows and Linux alike."""
     panel = window.plot_panel
     window.show_raw_frames()
     _settle(qapp)
@@ -540,8 +547,8 @@ def test_a_view_beside_the_trace_can_be_widened_over_it(window, qapp, kind):
     root.setSizes([1, total - 1])
     _settle(qapp)
     left = root.sizes()[0]
-    status = trace.status_label
-    assert left < status.fontMetrics().horizontalAdvance(status.text()) / 2
+    assert trace.header_fold() == 4
+    assert left < _unfolded_header(trace) / 2
     assert trace.width() <= left
     assert trace._header_row.minimumSize().width() <= trace.header.width()
     # Its panel's maximise, undock and close stay, whole, at the row's end.
@@ -560,8 +567,7 @@ def test_the_trace_in_its_own_window_can_be_made_as_narrow(window, qapp):
     own = trace.window()
     own.resize(1, own.height())
     _settle(qapp)
-    status = trace.status_label
-    assert own.width() < status.fontMetrics().horizontalAdvance(status.text()) / 2
+    assert own.width() < _unfolded_header(trace) / 2
     assert trace.header_fold() == 4
     assert trace._header_row.minimumSize().width() <= trace.header.width()
     buttons = area.panel('trace').buttons           # Dock back and close
