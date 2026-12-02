@@ -13,6 +13,7 @@
 - **Changed:** the plot toolbar is regrouped; the signal table shows Cursor 1, Cursor 2, Δ and Unit by default, and its column menu stays open while ticking.
 - **Faster:** the plot and its panels repaint once per zoom, resize or panel change, so a cursor move with every panel open is several times quicker.
 - **Fixed:** damaged or hostile files no longer hang or freeze the application: BLF and MDF files with impossible sizes, configurations with wrong values, too many tabs or markers, or thousands of missing signals, unusable map files and formula libraries, and a measurement on a network share that does not answer.
+- **Fixed:** the application no longer closes while drawing a signal with no valid value in view, or just after a change of plot mode.
 - **Fixed:** infinite or extreme values plot, and zooming far out draws, without errors; statistics and Δ work for signals whose value table names special values; overlapping marker names stand on rows of their own.
 - **Fixed:** exported labels and names that a spreadsheet would run as formulas are written as text, settings files are written whole or not at all, and the crash log stays small.
 - **Changed:** Help and About link to the help on osvanta.com.
