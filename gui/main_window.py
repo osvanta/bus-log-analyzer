@@ -71,7 +71,9 @@ from core.bus_types import (
     sort_key,
 )
 from core.channel_config import ChannelConfig
-from gui import app_data, app_log, configuration, session_restore, survey_prompt
+from gui import (
+    app_data, app_log, configuration, measurement_support, session_restore, survey_prompt,
+)
 from gui.bin_menu import BinMenu
 from gui.brand_logo import BrandLogo, leave_logo_unframed
 from gui.dbc_manager import DBCManagerDialog
@@ -120,28 +122,34 @@ if TYPE_CHECKING:
 # window does not need. These stand-ins import them on first use, and keep the
 # names here, where the tests patch them. Once the window is up,
 # _preload_measurement_support() imports them in the background, so the first
-# Open Measurement does not wait either.
+# Open Measurement does not wait either. Each first lets that import finish,
+# with the window painting (measurement_support.ready()).
 def LoadWorker(*args, **kwargs) -> _LoadWorker:  # noqa: N802 — stands in for the class
+    measurement_support.ready()
     from gui.load_worker import LoadWorker
     return LoadWorker(*args, **kwargs)
 
 
 def dbc_required_for(path: str) -> bool:
+    measurement_support.ready()
     from core.readers import dbc_required_for
     return dbc_required_for(path)
 
 
 def database_mandatory_for(path: str) -> bool:
+    measurement_support.ready()
     from core.readers import database_mandatory_for
     return database_mandatory_for(path)
 
 
 def has_mixed_mdf_content(path: str) -> bool:
+    measurement_support.ready()
     from core.readers import has_mixed_mdf_content
     return has_mixed_mdf_content(path)
 
 
 def prescan_measurement(*args, **kwargs):
+    measurement_support.ready()
     from core.readers import prescan_measurement
     return prescan_measurement(*args, **kwargs)
 
@@ -157,13 +165,7 @@ BRAND_LOGO_HEIGHT = 28
 
 
 def _preload_measurement_support() -> None:
-    def load() -> None:
-        try:
-            import gui.load_worker  # noqa: F401 — imports core.readers too
-        except Exception:
-            pass  # raised again, in full, where Open Measurement imports it
-        _remove_leftover_trace_files()
-    threading.Thread(target=load, name='Measurement support preload', daemon=True).start()
+    measurement_support.preload(after=_remove_leftover_trace_files)
 
 
 def _remove_leftover_trace_files() -> None:
@@ -279,6 +281,10 @@ class MainWindow(QMainWindow):
 
     def __init__(self, app_name: str, version: str, parent: QWidget | None = None, splash=None) -> None:
         super().__init__(parent)
+        # The status shown, and the one before a wait for the file readers,
+        # put back after it (_show_reader_wait).
+        self._status_args: tuple[str, str] | None = None
+        self._status_before_reader_wait: tuple[str, str] | None = None
         self.app_name = app_name
         self.version = version
         self.setWindowTitle(f'{app_name} {version}')
@@ -379,6 +385,7 @@ class MainWindow(QMainWindow):
         self._close_retry.setInterval(100)
         self._close_retry.timeout.connect(self.close)
         self._measurement_support_preloaded = False
+        measurement_support.set_notice(self._show_reader_wait)
         # Counts this start once the window is up, and asks for the user
         # survey when it is due: see gui.survey_prompt.
         self._survey_start_counted = False
@@ -1322,6 +1329,7 @@ class MainWindow(QMainWindow):
         if Path(path).suffix.lower() != '.blf':
             return True
 
+        measurement_support.ready()
         from core.readers.blf_content import blf_bus_content
         content = blf_bus_content(path)
         if content.has_can or content.has_lin or content.truncated:
@@ -4224,7 +4232,24 @@ class MainWindow(QMainWindow):
     def _set_ready_status(self) -> None:
         self._update_status('Ready', self._OPEN_MEASUREMENT_STEP)
 
+    # Shown while the window waits for the background import of the file
+    # readers: a first start after an install or update reads them from disk.
+    READER_WAIT_STATUS = ('Preparing the file readers…',
+                          'One moment: the first start after an install or update takes longer')
+
+    def _show_reader_wait(self, waiting: bool) -> None:
+        """Say why the window waits for the file readers, and put the status
+        back once it no longer does (measurement_support.ready())."""
+        if waiting:
+            self._status_before_reader_wait = self._status_args
+            self._update_status(*self.READER_WAIT_STATUS)
+            return
+        before, self._status_before_reader_wait = self._status_before_reader_wait, None
+        if before is not None and self._status_args == self.READER_WAIT_STATUS:
+            self._update_status(*before)
+
     def _update_status(self, state: str, next_step: str) -> None:
+        self._status_args = (state, next_step)
         self.status_state_label.setText(f'State: {state}')
         self.status_next_step_label.setText(f'Next: {next_step}')
         self._status_overlay = (f'State: {state}', f'Next: {next_step}')
