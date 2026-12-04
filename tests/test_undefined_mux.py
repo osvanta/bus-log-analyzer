@@ -59,7 +59,7 @@ BO_ 611 Slow: 8 ECU
  SG_ Sel M : 0|2@1+ (1,0) [0|3] "" ECU
  SG_ Temp m0 : 15|16@0+ (0.1,0) [0|6553.5] "" ECU
  SG_ Volt m1 : 15|16@0+ (0.01,0) [0|655.35] "" ECU
- SG_ Ratio : 39|32@0- (1,0) [0|0] "" ECU
+ SG_ Ratio : 30|32@0- (1,0) [0|0] "" ECU
 
 SIG_VALTYPE_ 611 Ratio : 1;
 
@@ -101,9 +101,12 @@ def _nested(i):
 
 
 def _slow(i):
-    # Slow path: Motorola signals and a Motorola float. Starts on Sel 3.
+    # Slow path: a Motorola float that is not byte-aligned (bits 25..56 of
+    # the frame, read most significant first), which only cantools decodes.
+    # Motorola integers alone would take the fast path. Starts on Sel 3.
     sel = (3, 0, 1)[i % 3]
-    return bytes([sel, 0x01, 0x23 + i, 0]) + struct.pack(">f", 1.5 + i)
+    ratio_bits = struct.unpack(">I", struct.pack(">f", 1.5 + i))[0]
+    return bytes([sel, 0x01, 0x23 + i]) + (ratio_bits << 7).to_bytes(5, "big")
 
 
 def _frames():

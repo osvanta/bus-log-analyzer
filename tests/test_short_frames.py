@@ -25,9 +25,9 @@ from core.vectorized_decoder import MessageVectorDecoder
 _KWARGS = {'decode_choices': False, 'scaling': True,
            'allow_truncated': True, 'allow_excess': True}
 
-# Little-endian (fast path): byte and odd bit offsets, signed and scaled,
-# a float, a 16-byte CAN FD message and a multiplexed one. Big-endian
-# (slow path): Motorola signals across byte boundaries.
+# Little-endian: byte and odd bit offsets, signed and scaled, a float, a
+# 16-byte CAN FD message and a multiplexed one. Big-endian: Motorola signals
+# across byte boundaries. All on the fast path.
 _UNIT_DBC = '''VERSION ""
 NS_ :
 BS_:
@@ -79,7 +79,7 @@ def _expected(message, data: np.ndarray, lengths: np.ndarray) -> dict[str, list]
 
 
 @pytest.mark.parametrize('name, fast', [
-    ('LittleEndian', True), ('Muxed', True), ('Long', True), ('BigEndian', False),
+    ('LittleEndian', True), ('Muxed', True), ('Long', True), ('BigEndian', True),
 ])
 def test_each_row_decodes_what_cantools_decodes_from_the_bytes_it_holds(
         unit_db, name, fast):

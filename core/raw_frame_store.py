@@ -247,26 +247,42 @@ class _Payload:
                 self.long_file.fileno(), self.long_bytes, access=mmap.ACCESS_READ
             )
 
-    def rows(self, indices, flags: np.ndarray) -> np.ndarray:
-        """The 64-byte rows of *indices* (array or slice); *flags* are theirs."""
+    def rows(self, indices, flags: np.ndarray, width: int = _DATA_BYTES) -> np.ndarray:
+        """
+        The first *width* bytes (64 by default) of the rows of *indices* (array
+        or slice), zero past each frame's data; *flags* are theirs.
+
+        A decoder that has verified its fast path reads only the bytes its
+        signals span, so it asks for that many: the common classic-CAN case is
+        then one gather of the 8-byte words and no 64-byte rebuild. The rows
+        returned may share memory with the mapped file: read them, do not
+        write them.
+        """
+        width = min(int(width), _DATA_BYTES)
         short = np.frombuffer(
             self._short_map, dtype='<u8', count=self.count
         )[indices]
-        out = np.zeros((len(short), _DATA_BYTES), dtype=np.uint8)
-        out[:, :_SHORT_BYTES] = short.view(np.uint8).reshape(-1, _SHORT_BYTES)
         long = (np.asarray(flags) & np.uint8(FLAG_LONG)) != 0
+        first = short.view(np.uint8).reshape(-1, _SHORT_BYTES)
+        if width <= _SHORT_BYTES and not long.any():
+            # Every row's data is in its word: nothing to put together.
+            return first[:, :width]
+        out = np.zeros((len(short), width), dtype=np.uint8)
+        head = min(width, _SHORT_BYTES)
+        out[:, :head] = first[:, :head]
         if long.any():
             slots = short[long]
             offsets = (slots >> np.uint64(8)).astype(np.int64)
-            lengths = (slots & np.uint64(0xFF)).astype(np.int64)
+            # Only the bytes within *width* of each overflowed row.
+            lengths = np.minimum((slots & np.uint64(0xFF)).astype(np.int64), width)
             # Every kept byte's position in the overflow file, in row order.
             starts = np.cumsum(lengths) - lengths
             positions = (
                 np.repeat(offsets - starts, lengths) + np.arange(int(lengths.sum()))
             )
             data = np.frombuffer(self._long_map, dtype=np.uint8, count=self.long_bytes)
-            overflow = np.zeros((len(slots), _DATA_BYTES), dtype=np.uint8)
-            overflow[np.arange(_DATA_BYTES) < lengths[:, None]] = data[positions]
+            overflow = np.zeros((len(slots), width), dtype=np.uint8)
+            overflow[np.arange(width) < lengths[:, None]] = data[positions]
             out[long] = overflow
         return out
 
@@ -986,13 +1002,15 @@ class RawFrameStore:
     def payload_mapped(self) -> bool:
         return self._payload is not None and self._payload.mapped
 
-    def rows(self, indices) -> np.ndarray:
+    def rows(self, indices, width: int = _DATA_BYTES) -> np.ndarray:
         """
-        The 64-byte payload rows of *indices* (an index array or a slice),
-        zero past each frame's data, as one ``(k, 64)`` uint8 array.
+        The payload rows of *indices* (an index array or a slice), zero past
+        each frame's data, as one ``(k, width)`` uint8 array: the first
+        *width* bytes of each frame, all 64 by default. The array may be a
+        view of the mapped file: read it, do not write to it.
         """
         flags = np.frombuffer(self.flags, dtype=np.uint8)[indices]
-        return self._payload.rows(indices, flags)
+        return self._payload.rows(indices, flags, width)
 
     def channel_keys(self) -> list[BusChannel]:
         """
