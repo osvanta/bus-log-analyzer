@@ -4,7 +4,7 @@
 > repository moved to `github.com/osvanta/bus-log-analyzer`. Releases up to and
 > including v00.00.60 were published as **CAN Scope / CANScope**; the entries below
 > use the names in force at the time of each release.
-## [v00.02.04] — 2026-12-03: panels beside the plot, GPS track, a new CAN Trace, Linux, and safer handling of damaged files
+## [v00.02.04] — 2026-12-05: panels beside the plot, GPS track, a new CAN Trace, Linux, and safer handling of damaged files
 
 - **Added:** views in panels beside the plot: Table, CAN Trace, XY plot, histogram, residency map and GPS track, each docked where it fits, maximised or in a window of its own, with its buttons in its own header.
 - **Added:** state lanes for signals that name their states, and a GPS track of the measurement's route over an optional map file kept on the PC.
@@ -12,6 +12,7 @@
 - **Changed:** the CAN Trace: a two-level time scroll, search down to signal names and values, a filter and colours, error and remote frames named, and a panel that can be made much narrower.
 - **Changed:** the plot toolbar is regrouped; the signal table shows Cursor 1, Cursor 2, Δ and Unit by default, and its column menu stays open while ticking.
 - **Faster:** the plot and its panels repaint once per zoom, resize or panel change, so a cursor move with every panel open is several times quicker.
+- **Faster:** a large bus log whose databases use big-endian (Motorola) signals decodes in about two-thirds of the time: a 5 GB log loads in about 2 minutes instead of 3, with the same results.
 - **Fixed:** damaged or hostile files no longer hang or freeze the application: BLF and MDF files with impossible sizes, configurations with wrong values, too many tabs or markers, or thousands of missing signals, unusable map files and formula libraries, and a measurement on a network share that does not answer.
 - **Fixed:** the application no longer closes while drawing a signal with no valid value in view, or just after a change of plot mode.
 - **Fixed:** the window keeps answering when the last session is reopened while the file readers still load, on the first start after an update.
