@@ -80,14 +80,20 @@ def _settle(qapp):
 # ── The time plot's name ─────────────────────────────────────────────────
 
 
-def test_the_signal_tables_name_column_is_headed_by_the_plots_name(window):
-    from gui.plot_widget import PLOT_NAME
+def test_the_signal_tables_name_column_is_headed_signal_name_whatever_the_plot_is_called(window):
+    from gui.plot_widget import NAME_COLUMN, PLOT_NAME
 
     panel = window.plot_panel
-    assert panel.table.horizontalHeaderItem(1).text() == PLOT_NAME == panel.plot_name()
+    assert NAME_COLUMN == 'Signal name'
+    assert panel.table.horizontalHeaderItem(1).text() == NAME_COLUMN
+    assert panel.plot_name() == PLOT_NAME == panel.panels.title('plot')
     panel.set_plot_name('  Drive   cycle  ')
-    assert panel.table.horizontalHeaderItem(1).text() == 'Drive cycle'
-    assert panel.panels.title('plot') == 'Drive cycle'
+    assert panel.plot_name() == 'Drive cycle' == panel.panels.title('plot')
+    assert panel.table.horizontalHeaderItem(1).text() == NAME_COLUMN
+    for switch in (lambda: panel.set_multi_axis(True), lambda: panel.set_stacked(True),
+                   lambda: panel.set_multistack(True), lambda: panel.set_multistack(False)):
+        switch()
+        assert panel.table.horizontalHeaderItem(1).text() == NAME_COLUMN
     panel.set_plot_name('')                       # an empty name falls back
     assert panel.plot_name() == PLOT_NAME
 
@@ -101,7 +107,7 @@ def test_renaming_the_plot_in_place(window, qapp):
     named = []
     panel.plotNameChanged.connect(named.append)
     panel.rename_plot()
-    editor = panel.table.horizontalHeader().findChild(_NameEditor)
+    editor = panel.plot_header.findChild(_NameEditor)
     assert editor is not None and editor.text() == panel.plot_name()
     editor.setText('Thermal')
     QTest.keyClick(editor, Qt.Key.Key_Return)

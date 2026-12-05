@@ -723,10 +723,12 @@ class _CheckDelegate(QStyledItemDelegate):
 
 # Rows dragged out of a signal table: their signal keys, one to a line.
 ROW_MIME_TYPE = 'application/x-osvanta-row-reorder'
-# The time plot's name until the user gives it one. It heads the signal
-# table's name column, so the column reads as that plot's signals.
+# The time plot's name until the user gives it one: its panel's title.
 PLOT_NAME = 'Time plot'
 MAX_PLOT_NAME = 40
+# The signal table's name column is headed by this, whatever the plot is
+# called, in every plot mode and tab.
+NAME_COLUMN = 'Signal name'
 
 
 class _ReorderTable(QTableWidget):
@@ -1469,7 +1471,7 @@ class PlotPanel(QWidget):
         # ── Signal table ──────────────────────────────────────────────────
         self.table = _ReorderTable(0, _HEX_COL + 1)
         self.table.setHorizontalHeaderLabels(
-            ['☑', PLOT_NAME, 'Cursor 1', 'Cursor 2', 'Unit', 'Ax', 'Axis', *STAT_COLUMNS,
+            ['☑', NAME_COLUMN, 'Cursor 1', 'Cursor 2', 'Unit', 'Ax', 'Axis', *STAT_COLUMNS,
              DELTA_COLUMN, HEX_COLUMN])
         self._column_choices = {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()}
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -1512,11 +1514,6 @@ class PlotPanel(QWidget):
         self._apply_column_visibility()
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._show_table_header_menu)
-        # The name column's header is the time plot's name: a double-click
-        # renames the plot.
-        hdr.sectionDoubleClicked.connect(lambda section: section == 1 and self.rename_plot())
-        self.table.horizontalHeaderItem(1).setToolTip(
-            "The time plot's name. Double-click to rename it.")
 
         self.table_panel = QWidget()
         _panel_layout = QVBoxLayout(self.table_panel)
@@ -4154,25 +4151,21 @@ class PlotPanel(QWidget):
         return self._plot_name
 
     def set_plot_name(self, name: str) -> None:
-        """Name the time plot. The name heads the signal table's name column
-        and the plot's panel title."""
+        """Name the time plot: its panel's title. The signal table's name
+        column keeps its own header (NAME_COLUMN)."""
         name = ' '.join(str(name or '').split())[:MAX_PLOT_NAME] or PLOT_NAME
         self._plot_name = name
-        item = self.table.horizontalHeaderItem(1)
-        if item is not None:
-            item.setText(name)
         self.panels.set_title('plot', name)
 
     def rename_plot(self) -> None:
-        """Edit the plot's name in place, over the name column's header:
-        Enter keeps it, Escape does not."""
-        header = self.table.horizontalHeader()
-        editor = _NameEditor(header)
+        """Edit the plot's name in place, over the plot's header band: Enter
+        keeps it, Escape does not."""
+        band = self.plot_header
+        editor = _NameEditor(band)
         editor.setMaxLength(MAX_PLOT_NAME)
         editor.setText(self._plot_name)
         editor.selectAll()
-        left = header.sectionViewportPosition(1)
-        editor.setGeometry(left, 0, max(header.sectionSize(1), 120), header.height())
+        editor.setGeometry(0, 0, max(min(band.width() // 2, 240), 120), band.height())
 
         def finish(keep: bool) -> None:
             if keep and editor.text().strip() and editor.text().strip() != self._plot_name:
