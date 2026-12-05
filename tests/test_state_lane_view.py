@@ -552,6 +552,45 @@ def test_clear_shaded_time_is_offered_while_time_is_shaded(window, qapp):
     assert panel.time_spans() == []
 
 
+def test_a_plain_click_on_the_plot_lets_go_of_the_shaded_time(window, qapp):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+    panel = _mode(window, qapp, 'stacked')
+    panel._on_lane_clicked('Gear', panel.lane_of('Gear').at(150.0), 150.0)
+    _settle(qapp)
+    assert panel.time_spans() and panel.v_line.value() == pytest.approx(103.0)
+    changed = []
+    panel.timeSpansChanged.connect(lambda: changed.append(panel.time_spans()))
+    # A click on a curve row, away from every stretch and cursor line.
+    plot = panel._stacked_plots[0]
+    low, high = plot.vb.viewRange()[1]
+    scene = plot.vb.mapViewToScene(QPointF(400.0, (low + high) / 2))
+    point = panel.glw.mapFromScene(scene)
+    QTest.mouseClick(panel.glw.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, QPoint(point.x(), point.y()))
+    _settle(qapp)
+    assert panel.time_spans() == [] and panel._span_items == []
+    assert panel.lane_pick() is None and changed == [[]]
+    assert panel.v_line.value() == pytest.approx(400.0, abs=2.0)   # the click still places Cursor 1
+
+
+def test_escape_lets_go_of_the_shaded_time(window, qapp):
+    panel = _mode(window, qapp, 'stacked')
+    assert not window._esc_rect_zoom.isEnabled()                  # left to others
+    panel._on_lane_clicked('Gear', panel.lane_of('Gear').at(150.0), 150.0)
+    assert window._esc_rect_zoom.isEnabled()
+    window._escape()
+    assert panel.time_spans() == [] and not window._esc_rect_zoom.isEnabled()
+    # Rectangle Zoom comes first: Esc leaves it and keeps the shading.
+    panel._on_lane_clicked('Gear', panel.lane_of('Gear').at(150.0), 150.0)
+    window.btn_zoom_rect.setChecked(True)
+    window._escape()
+    assert not window.btn_zoom_rect.isChecked() and panel.time_spans()
+    assert window._esc_rect_zoom.isEnabled()
+    window._escape()
+    assert panel.time_spans() == []
+
+
 def test_the_choice_is_saved_with_the_tab_and_restored(window, qapp):
     from gui.plot_tabs import describe_tab
     panel = _mode(window, qapp, 'stacked')

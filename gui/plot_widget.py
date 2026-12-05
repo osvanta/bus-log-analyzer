@@ -1245,6 +1245,9 @@ class PlotPanel(QWidget):
     panelClosedByUser = Signal(str)
     # The user renamed the time plot: its new name.
     plotNameChanged = Signal(str)
+    # The shaded stretches of time changed (a lane click, a view's bar, or
+    # letting go of them).
+    timeSpansChanged = Signal()
 
     # Adaptive data-point display: symbols are drawn only when the number of
     # samples visible in the current X viewport is at or below this cap (per
@@ -3952,6 +3955,14 @@ class PlotPanel(QWidget):
         self._time_spans = [(float(start), float(end)) for start, end in spans]
         self._lane_pick = None
         self._draw_time_spans()
+        self.timeSpansChanged.emit()
+
+    def clear_time_spans(self) -> None:
+        """Let go of the shaded time, and of the bar or box that shaded it:
+        Esc, a plain click on the plot and the menu's Clear shaded time."""
+        for view in list(self._xy_views.values()):
+            view.pick_bar(None)
+        self.set_time_spans([])
 
     def _row_targets(self) -> list:
         """Every plot a time-wide mark is drawn on: the stacked rows, or the
@@ -6279,7 +6290,7 @@ class PlotPanel(QWidget):
         menu.addMenu(show_menu)
         if self._time_spans:
             clear = QAction('Clear shaded time', menu)
-            clear.triggered.connect(lambda _checked=False: self.set_time_spans([]))
+            clear.triggered.connect(lambda _checked=False: self.clear_time_spans())
             menu.addAction(clear)
         return show_menu
 
@@ -6424,6 +6435,8 @@ class PlotPanel(QWidget):
                     if isinstance(item, pg.InfiniteLine) and item.movable:
                         return
                     item = item.parentItem()
+            if self._time_spans:
+                self.clear_time_spans()   # a click on the plot lets go of the shaded time
             x = vb.mapSceneToView(pos).x()
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             if self._rect_zoom:
