@@ -189,9 +189,16 @@ def test_log_handle_lies_between_the_plot_and_the_panel(qapp, window, log_open):
     plot = _in_window(window, window.plot_panel.panels._group_of('plot'))
 
     assert window.log_panel_open() == log_open
-    assert window.bottom_dock.isVisible()          # folded, its title line
     assert tab.top() > plot.bottom()
-    assert tab.bottom() + 1 == window.bottom_dock.geometry().top()
+    if log_open:
+        assert window.bottom_dock.isVisible()
+        assert tab.bottom() + 1 == window.bottom_dock.geometry().top()
+    else:
+        # Folded away, the panel takes no room: the handle lies on the plot
+        # area's bottom edge, right over the status bar.
+        assert not window.bottom_dock.isVisible()
+        assert tab.bottom() == window.centralWidget().geometry().bottom()
+        assert tab.bottom() + 1 == _in_window(window, window.statusBar()).top()
     assert abs(tab.center().x() - window.rect().center().x()) <= 1
     assert window.bottom_edge_btn.arrow() == (
         Qt.ArrowType.DownArrow if log_open else Qt.ArrowType.UpArrow)
@@ -228,26 +235,32 @@ def test_handles_bring_their_panels_back(qapp, window):
     assert not window.log_panel_open() and window.left_dock.isVisible()
 
 
-def test_the_log_panel_starts_folded_to_one_line_across_the_foot(qapp, window):
+def test_the_log_panel_starts_folded_away_with_its_name_in_the_status_bar(qapp, window):
     from PySide6.QtCore import Qt
 
-    dock, tabs, title = window.bottom_dock, window.bottom_tabs, window.bottom_dock.titleBarWidget()
-    assert dock.isVisible() and not window.log_panel_open()
-    assert dock.height() == title.height() and tabs.height() == 0
-    # Across the window's foot, not only as wide as its title.
-    foot = dock.geometry()
-    assert foot.left() == 0 and foot.right() == window.width() - 1
-    assert foot.bottom() + 1 == _in_window(window, window.statusBar()).top()
-    # Opened, it has room again; folded and opened, the height it was left at.
+    dock, tabs, name = window.bottom_dock, window.bottom_tabs, window.log_panel_label
+    assert not window.log_panel_open() and not dock.isVisible()
+    # Nothing between the plot area and the status bar: the panel's name is
+    # at the bar's left end, before the state, where its handle above is.
+    assert window.centralWidget().geometry().bottom() + 1 == _in_window(window, window.statusBar()).top()
+    assert name.isVisible() and name.parentWidget() is window.statusBar()
+    assert name.text() == 'Log / Diagnostics / Measurement'
+    assert name.geometry().right() < window.status_state_label.geometry().left()
+    # Opened, it has room again under its title line, and its name leaves
+    # the bar; folded and opened, the height it was left at.
     _click(qapp, window.bottom_edge_btn)
-    assert window.log_panel_open() and tabs.height() > 100
+    assert window.log_panel_open() and dock.isVisible() and tabs.height() > 100
+    assert not name.isVisible()
+    title = dock.titleBarWidget()
+    assert title.isVisible() and title.height() > 0
+    assert dock.geometry().left() == 0 and dock.geometry().right() == window.width() - 1
     window.resizeDocks([dock], [240], Qt.Orientation.Vertical)
     _settle(qapp)
     left_at = dock.height()
     _click(qapp, window.bottom_edge_btn)
-    assert dock.height() == title.height()
+    assert not dock.isVisible() and name.isVisible()
     _click(qapp, window.bottom_edge_btn)
-    assert dock.height() == left_at
+    assert dock.height() == left_at and not name.isVisible()
 
 
 def test_the_log_panel_opens_as_it_was_left(qapp, monkeypatch, tmp_path):
