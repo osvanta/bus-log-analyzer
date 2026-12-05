@@ -512,6 +512,7 @@ class MainWindow(QMainWindow):
         panel.panels.window_title = lambda title, p=panel: self._window_title_for(p, title)
         panel.panelClosedByUser.connect(lambda key, p=panel: self._on_panel_closed(p, key))
         panel.panels.panelsChanged.connect(self._panels_changed)
+        panel.timeSpansChanged.connect(self._update_escape)
         return panel
 
     def _share_markers(self, panel: PlotPanel) -> None:
@@ -564,6 +565,7 @@ class MainWindow(QMainWindow):
             button.blockSignals(False)
         self.btn_hide_line.setEnabled(panel._show_points)
         self._show_layout_name()
+        self._update_escape()        # its own shaded time and maximised panel
 
     def _splash_status(self, message: str) -> None:
         """Forward a status message to the splash screen if still visible."""
@@ -939,8 +941,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence('Z'), self, activated=self.btn_zoom_rect.toggle)
         QShortcut(QKeySequence('S'), self, activated=self._toggle_line_mode)
         # Esc leaves Rectangle Zoom, else gives a maximised panel's room
-        # back; while neither is on, Esc is left to others, such as a table
-        # cell being edited.
+        # back, else lets go of the shaded time; while none is on, Esc is
+        # left to others, such as a table cell being edited.
         self._esc_rect_zoom = QShortcut(QKeySequence(Qt.Key.Key_Escape), self,
                                         activated=self._escape)
         self._update_escape()
@@ -2194,6 +2196,8 @@ class MainWindow(QMainWindow):
             self.btn_zoom_rect.setChecked(False)
         elif self.plot_panel.panels.maximised() is not None:
             self.plot_panel.panels.restore()
+        elif self.plot_panel.time_spans():
+            self.plot_panel.clear_time_spans()
         self._update_escape()
 
     def _update_escape(self) -> None:
@@ -2201,7 +2205,8 @@ class MainWindow(QMainWindow):
             return
         self._esc_rect_zoom.setEnabled(
             self.btn_zoom_rect.isChecked()
-            or self.plot_panel.panels.maximised() is not None)
+            or self.plot_panel.panels.maximised() is not None
+            or bool(self.plot_panel.time_spans()))
 
     def _window_title_for(self, panel: PlotPanel, title: str) -> str:
         """A panel's own window names its plot tab too."""
@@ -3727,13 +3732,13 @@ class MainWindow(QMainWindow):
         ('Z',               'Rectangle Zoom on/off — drag a box on the plot to zoom into it'),
         ('Shift + drag on plot', 'In Rectangle Zoom: zoom out around the box; a smaller box zooms out further'),
         ('Double-click on plot', 'In Rectangle Zoom: fit to window, the whole recording'),
-        ('Esc',             'Leave Rectangle Zoom, or give a maximised panel its room back'),
+        ('Esc',             'Leave Rectangle Zoom, give a maximised panel its room back, or clear the shaded time'),
         ('S',               'Step Mode or Interpolation Mode — each value held until the next sample, or straight lines'),
         ('Space',           'Plot selected signal(s) from the signal tree'),
         ('C',               'Change color of the selected signal'),
         ('R',               'Toggle Cursor 1 and Cursor 2 on/off together'),
         ('M',               'Add a marker at Cursor 1; right-click the plot for more'),
-        ('Click on plot',   'Place Cursor 1 there, switching it on if it is off'),
+        ('Click on plot',   'Place Cursor 1 there, switching it on if it is off; clears the shaded time'),
         ('Shift + click on plot', 'Place Cursor 2 there, switching it on if it is off'),
         ('Delete',          'Remove selected signal from plot'),
         ('Ctrl + Z',        'Undo last plot action (up to 3 levels)'),
