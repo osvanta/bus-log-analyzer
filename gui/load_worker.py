@@ -749,8 +749,13 @@ class LoadWorker(QObject):
             failed = False
             for group_idx in slices:
                 try:
+                    # Only the bytes the decoder reads: the whole message
+                    # until its fast path is verified, then just the bytes its
+                    # signals span, so a classic message is decoded straight
+                    # from its stored 8-byte words.
                     sig_results = msg_dec.decode(
-                        rfs.rows(group_idx), lengths=dlcs_np[group_idx])
+                        rfs.rows(group_idx, msg_dec.bytes_wanted),
+                        lengths=dlcs_np[group_idx])
                 except Exception:
                     failed = True
                     break

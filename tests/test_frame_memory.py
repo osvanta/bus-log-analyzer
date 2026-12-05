@@ -250,7 +250,10 @@ def test_decode_heap_does_not_follow_the_frame_count(sample_dbc_path, monkeypatc
     large = _decode_peak(2_000_000, sample_dbc_path)
     # Four times the frames: the one-pass decode held about 60 bytes of
     # heap per frame (120 MB here); chunked, the peak stays put. Measured
-    # 27 MB and 40 MB on Windows, 26 MB and 40 MB on Linux: the margin
-    # leaves room for the allocator, not for growth with the frame count.
-    assert large < small * 1.6
+    # 24 MB and 40 MB on Windows, 27 MB and 40 MB before the decode read a
+    # message's bytes straight from the stored words instead of rebuilt
+    # 64-byte rows (the large run's peak is the per-ID group index, which
+    # that did not touch). The margin leaves room for the allocator, not
+    # for the four-fold growth of a one-pass decode.
+    assert large < small * 2.0
     assert large < 48 * 1024 * 1024

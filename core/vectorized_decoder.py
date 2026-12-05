@@ -16,12 +16,14 @@ Coverage
 --------
 **Fast path** (vectorised, ≥ 50× faster):
   * little-endian integer signals, signed or unsigned, 1–64 bits
-  * byte-aligned little-endian float32 / float64
+  * big-endian (Motorola sawtooth) integer signals, signed or unsigned,
+    1–64 bits, as long as the signal lies within eight consecutive bytes
+  * byte-aligned float32 / float64 of either byte order
   * arbitrary `start_bit` (need not be byte-aligned)
-  * simple and nested little-endian multiplexed branches
+  * simple and nested multiplexed branches
 
 **Slow path** (per-row cantools fallback, same speed as the old decoder):
-  * big-endian (Motorola sawtooth) signals
+  * a big-endian signal spread over nine bytes (64 bits, not byte-aligned)
   * non-byte-aligned floats
   * multiplexed signals with scaled/nonstandard multiplexer selectors
   * anything that fails the per-message correctness check (compared against
@@ -49,6 +51,23 @@ Given each row's byte length, a frame shorter than its message yields only
 the signals that fit in the bytes it holds, as `message.decode()` does with
 `allow_truncated`: a signal past the end is NaN on that row, never a value
 read from the zero padding of the fixed-width record.
+
+Byte order
+----------
+A DBC gives a Motorola signal's start bit as its most significant bit, in the
+sawtooth numbering where bit 7 of byte 0 is followed by bit 0 of byte 1. In
+the stream of bits read most significant first, that bit sits at
+``(start // 8) * 8 + 7 - start % 8``, and the signal's ``length`` bits follow
+it. The fast path assembles the bytes it spans most significant first into
+one 64-bit word, shifts and masks, which is what cantools does one row at a
+time.
+
+Narrow rows
+-----------
+Once a message's fast path is verified, :attr:`MessageVectorDecoder.bytes_wanted`
+is the number of payload bytes its signals actually read, so a caller can hand
+over rows that wide instead of the full 64-byte record. Until then, and for a
+message on the slow path, it is the message's length, which cantools needs.
 """
 from __future__ import annotations
 
@@ -72,7 +91,7 @@ class SignalExtractor:
         'name', 'unit', 'choices', 'scale', 'offset',
         'start_bit', 'length', 'byte_order', 'is_signed', 'is_float',
         'fast_path', 'is_multiplexer', 'multiplexer_ids',
-        'multiplexer_signal', 'bytes_needed',
+        'multiplexer_signal', 'bytes_needed', 'first_byte', 'shift',
     )
 
     def __init__(self, signal: Any) -> None:
@@ -90,21 +109,33 @@ class SignalExtractor:
         self.is_multiplexer = bool(getattr(signal, 'is_multiplexer', False))
         self.multiplexer_ids = tuple(getattr(signal, 'multiplexer_ids', None) or ())
         self.multiplexer_signal = getattr(signal, 'multiplexer_signal', None)
-        # How many bytes a frame must hold for this signal to be in it, for
-        # a little-endian signal: only the fast path reads it. The slow path
-        # hands cantools the bytes received, and cantools decides.
-        self.bytes_needed = (self.start_bit + self.length - 1) // 8 + 1
+        # The bytes the signal spans, first_byte to bytes_needed - 1, and for
+        # a big-endian signal the right shift that leaves its least
+        # significant bit at bit 0 once those bytes are assembled most
+        # significant first. bytes_needed is how many bytes a frame must
+        # hold for the signal to be in it: only the fast path reads it. The
+        # slow path hands cantools the bytes received, and cantools decides.
+        big_endian = self.byte_order != 'little_endian'
+        if big_endian:
+            msb = (self.start_bit // 8) * 8 + 7 - self.start_bit % 8
+            lsb = msb + self.length - 1
+            self.first_byte = msb // 8
+            self.bytes_needed = lsb // 8 + 1
+            self.shift = (self.bytes_needed - self.first_byte) * 8 - 1 - (lsb - self.first_byte * 8)
+        else:
+            self.first_byte = self.start_bit // 8
+            self.bytes_needed = (self.start_bit + self.length - 1) // 8 + 1
+            self.shift = self.start_bit % 8
 
-        if self.byte_order != 'little_endian':
-            self.fast_path = False
-        elif self.is_float:
-            # Only byte-aligned LE floats of 4 or 8 bytes are fast.
-            self.fast_path = (
-                (self.start_bit % 8 == 0)
-                and (self.length in (32, 64))
-            )
+        if self.is_float:
+            # Only byte-aligned floats of 4 or 8 bytes are fast; a big-endian
+            # float's start bit is the top bit of its first byte.
+            aligned = (self.start_bit % 8 == 7) if big_endian else (self.start_bit % 8 == 0)
+            self.fast_path = aligned and (self.length in (32, 64))
         elif 1 <= self.length <= 64:
-            self.fast_path = True
+            # Assembled in a 64-bit word: a big-endian signal that is not
+            # byte-aligned and 64 bits long spans nine bytes and stays slow.
+            self.fast_path = self.bytes_needed - self.first_byte <= 8
         else:
             self.fast_path = False
 
@@ -117,23 +148,31 @@ class SignalExtractor:
 
     def _extract_int(self, data_arr: np.ndarray) -> np.ndarray:
         L        = self.length
-        start    = self.start_bit
-        byte_off = start // 8
-        bit_off  = start % 8
-        nbytes   = (L + bit_off + 7) // 8
+        byte_off = self.first_byte
+        nbytes   = self.bytes_needed - byte_off
         max_b    = data_arr.shape[1]
         n        = data_arr.shape[0]
 
-        # Accumulate into uint64 — endianness-independent byte assembly
+        # Assemble the spanned bytes into one uint64: least significant byte
+        # first for a little-endian signal, most significant first for a
+        # big-endian one. A byte past the row's width reads as zero, as the
+        # zero padding of a full-width row would.
         raw = np.zeros(n, dtype=np.uint64)
-        for i in range(nbytes):
-            bidx = byte_off + i
-            if bidx >= max_b:
-                break
-            raw |= data_arr[:, bidx].astype(np.uint64) << np.uint64(i * 8)
+        if self.byte_order == 'little_endian':
+            for i in range(nbytes):
+                bidx = byte_off + i
+                if bidx >= max_b:
+                    break
+                raw |= data_arr[:, bidx].astype(np.uint64) << np.uint64(i * 8)
+        else:
+            for i in range(nbytes):
+                bidx = byte_off + i
+                raw <<= np.uint64(8)
+                if bidx < max_b:
+                    raw |= data_arr[:, bidx].astype(np.uint64)
 
-        if bit_off:
-            raw = raw >> np.uint64(bit_off)
+        if self.shift:
+            raw = raw >> np.uint64(self.shift)
         if L < 64:
             mask = (np.uint64(1) << np.uint64(L)) - np.uint64(1)
             raw = raw & mask
@@ -156,9 +195,18 @@ class SignalExtractor:
 
     def _extract_float(self, data_arr: np.ndarray) -> np.ndarray:
         nbytes = self.length // 8
-        byte_off = self.start_bit // 8
-        slice_arr = np.ascontiguousarray(data_arr[:, byte_off:byte_off + nbytes])
-        dtype = '<f4' if nbytes == 4 else '<f8'
+        byte_off = self.first_byte
+        slice_arr = data_arr[:, byte_off:byte_off + nbytes]
+        if slice_arr.shape[1] < nbytes:
+            # Past the row's width: zero bytes, as a full-width row would hold.
+            padded = np.zeros((data_arr.shape[0], nbytes), dtype=np.uint8)
+            padded[:, :slice_arr.shape[1]] = slice_arr
+            slice_arr = padded
+        slice_arr = np.ascontiguousarray(slice_arr)
+        if self.byte_order == 'little_endian':
+            dtype = '<f4' if nbytes == 4 else '<f8'
+        else:
+            dtype = '>f4' if nbytes == 4 else '>f8'
         floats = slice_arr.view(dtype).reshape(-1).astype(np.float64)
         if self.scale != 1.0 or self.offset != 0.0:
             floats = floats * self.scale + self.offset
@@ -205,6 +253,7 @@ class MessageVectorDecoder:
     __slots__ = (
         'message', 'signals', 'extractors', 'fully_fast',
         'expected_length', '_decode_kwargs', '_verified', 'branches',
+        '_bytes_read',
     )
 
     def __init__(self, message: Any, decode_kwargs: dict | None = None) -> None:
@@ -230,6 +279,26 @@ class MessageVectorDecoder:
         }
         self._verified = False   # per-message correctness check status
         self.branches = _branches_parents_first(self.extractors)
+        # The payload bytes the fast path reads: up to the last byte any
+        # signal spans, within the message's length.
+        self._bytes_read = min(
+            self.expected_length,
+            max((e.bytes_needed for e in self.extractors), default=0),
+        )
+
+    @property
+    def bytes_wanted(self) -> int:
+        """
+        How many payload bytes a row handed to :meth:`decode` must hold.
+
+        The message's length while the slow path may still be taken (before
+        the first-row check, or for a message it rejected): cantools reads
+        the whole message. Once the fast path is verified, only the bytes the
+        signals span, so a caller can skip rebuilding the rest of the record.
+        """
+        if self.fully_fast and self._verified:
+            return self._bytes_read
+        return self.expected_length
 
     # ── Public decode ─────────────────────────────────────────────────────
 
