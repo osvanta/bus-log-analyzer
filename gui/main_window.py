@@ -767,9 +767,9 @@ class MainWindow(QMainWindow):
         self.left_dock.setWidget(self.signal_tree)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.left_dock)
 
-        # The log panel folds to its title line, one line at the foot of the
-        # window, and opens as the user last left it: folded at first. Its
-        # height while open is kept for the next time it opens.
+        # The log panel folds away, leaving its name in the status bar, and
+        # opens as the user last left it: folded at first. Its height while
+        # open is kept for the next time it opens.
         self._log_open = bool(read_setting(self._user_settings_path, 'log_panel_open', False))
         self._log_height = self._LOG_HEIGHT
         self.bottom_tabs = QTabWidget()
@@ -824,6 +824,10 @@ class MainWindow(QMainWindow):
 
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
+        # The log panel's name while the panel is folded away, at the bar's
+        # left end under the handle that opens it (_set_log_open).
+        self.log_panel_label = QLabel(self.bottom_dock.windowTitle())
+        self.log_panel_label.setVisible(not self._log_open)
         self.status_state_label = QLabel('State: Ready')
         self.status_next_step_label = QLabel('Next: Open Measurement, then Databases, then Decode')
         self.debug_mode_label = QLabel('DEBUG MODE: ON')
@@ -831,6 +835,7 @@ class MainWindow(QMainWindow):
             'color: #ff6060; font-weight: bold; padding-right: 10px;'
         )
         self.debug_mode_label.hide()
+        self.statusBar().addWidget(self.log_panel_label)
         self.statusBar().addWidget(self.status_state_label)
         self.statusBar().addPermanentWidget(self.debug_mode_label)
         self.statusBar().addPermanentWidget(self.status_next_step_label, 1)
@@ -4064,36 +4069,32 @@ class MainWindow(QMainWindow):
     _LOG_LEAST_HEIGHT = 80
 
     def _toggle_bottom_panel(self) -> None:
-        """The log panel's handle: open the panel, or fold it to its title line."""
-        if not self.bottom_dock.isVisible():
-            self.bottom_dock.show()
-            self._set_log_open(True)
-        else:
-            self._set_log_open(not self._log_open)
+        """The log panel's handle: open the panel, or fold it away."""
+        self._set_log_open(not self.log_panel_open())
         self._sync_panel_toggle_buttons()
 
     def log_panel_open(self) -> bool:
-        """The log panel is open, not folded to its title line."""
+        """The log panel is open, not folded away."""
         return self._log_open and self.bottom_dock.isVisible()
 
     def _set_log_open(self, open_: bool, save: bool = True) -> None:
-        """Open the log panel, or fold it to its title line; remembered for
-        the next start."""
+        """Open the log panel, or fold it away; remembered for the next
+        start. Folded, it takes no room at the foot of the window: the plots
+        reach down to the status bar, and the panel's name stands at the
+        bar's left end, under the handle that opens it."""
         dock = self.bottom_dock
         if self._log_open and not open_ and dock.isVisible() and not dock.isFloating():
             self._log_height = max(dock.height(), self._LOG_LEAST_HEIGHT)
         self._log_open = bool(open_)
-        # Folded, its tabs keep their place with no height: hidden, they
-        # would leave the panel only as wide as its title.
-        self.bottom_tabs.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Preferred if self._log_open else QSizePolicy.Policy.Ignored)
         if self._log_open:
-            dock.setMinimumHeight(0)
-            dock.setMaximumHeight(16777215)    # QWIDGETSIZE_MAX
+            dock.show()
             self.resizeDocks([dock], [self._log_height], Qt.Orientation.Vertical)
         else:
-            dock.setFixedHeight(dock.titleBarWidget().sizeHint().height())
+            dock.hide()
+        # Not yet while the window is built: the status bar comes after the panels.
+        label = getattr(self, 'log_panel_label', None)
+        if label is not None:
+            label.setVisible(not self._log_open)
         if save:
             try:
                 write_setting(self._user_settings_path, 'log_panel_open', self._log_open)
