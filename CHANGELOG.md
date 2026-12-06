@@ -11,6 +11,8 @@
 - **Added:** a Linux build in every release, beside the Windows one.
 - **Changed:** the CAN Trace: a two-level time scroll, search down to signal names and values, a filter and colours, error and remote frames named, and a panel that can be made much narrower.
 - **Changed:** the plot toolbar is regrouped; the signal table shows Cursor 1, Cursor 2, Δ and Unit by default, and its column menu stays open while ticking.
+- **Changed:** the signal table's name column is headed "Signal name", and the folded log panel at the foot of the window takes no room.
+- **Fixed:** the time shaded by a state lane or a view's bar is let go with Esc or a click on the plot, not only from the right-click menu.
 - **Faster:** the plot and its panels repaint once per zoom, resize or panel change, so a cursor move with every panel open is several times quicker.
 - **Faster:** a large bus log whose databases use big-endian (Motorola) signals decodes in about two-thirds of the time: a 5 GB log loads in about 2 minutes instead of 3, with the same results.
 - **Fixed:** damaged or hostile files no longer hang or freeze the application: BLF and MDF files with impossible sizes, configurations with wrong values, too many tabs or markers, or thousands of missing signals, unusable map files and formula libraries, and a measurement on a network share that does not answer.
