@@ -14,7 +14,7 @@ bus-log-analyzer/
 │   ├── export.py                 # CSV export
 │   ├── mf4_writer.py             # Decoded signals → MF4 (asammdf); marks each group's bus channel so the file reopens with the same keys; plot markers become MF4 marker events
 │   ├── converter.py              # Tools ▸ Convert files: join / cut / keep signals / resample; MF4·MDF via asammdf, BLF·ASC frames via python-can, TRC via its reader
-│   ├── asammdf_fixes.py          # asammdf's bus-logging decode made to match the decoder: signed 8-bit off a byte boundary, J1939 "not available" kept, no −0.0
+│   ├── asammdf_fixes.py          # asammdf's bus-logging decode made to match the decoder: signed 8-bit off a byte boundary, J1939 "not available" kept, no −0.0; a window of records read from its own blocks
 │   ├── asammdf_guard.py          # Stops asammdf writing past the end of a channel's sample buffer (upstream overrun)
 │   ├── measurement_info.py       # A file's own information: MF4 header, events, attachments; BLF start/stop; ASC date line; TRC version, start, connections, events
 │   ├── signal_statistics.py      # Min / max / mean / std dev / RMS / samples of a signal over a time range
@@ -259,7 +259,11 @@ empty measurement with no error and nothing to point at.
   252); a J1939 signal "not available" in every sample is kept, as BLF and ASC
   show it, since the application never applies asammdf's J1939 invalidation
   marks; and a linear conversion with a negative factor and no offset gives
-  0.0 for raw 0, not −0.0 (MDF3 too). Rerun `tests/test_asammdf_fixes.py`
+  0.0 for raw 0, not −0.0 (MDF3 too). It also reads a window of records
+  (`record_offset`, `record_count`) from the blocks that hold it: asammdf's
+  own `get` and `select` read and decompress the whole group for a window of
+  a group of 200 MB or more, which made a 5 GB bus log take hours. Rerun
+  `tests/test_asammdf_fixes.py` and `tests/test_asammdf_windowed_reads.py`
   after any asammdf upgrade.
 - `blf_content.py` scans object types — stopping at the first CAN object, so a
   normal CAN log costs one container — and `reader_factory` refuses a BLF

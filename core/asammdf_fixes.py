@@ -20,6 +20,16 @@ must give the same signals and values. asammdf 8.8.27 differs in three ways:
 * A linear conversion with a negative factor and no offset turns raw 0 into
   -0.0, where the decoder gives 0.0 (an MDF3 file's as well).
 
+A fourth difference is cost, not values. Asked for a window of records
+(``record_offset``, ``record_count``), asammdf's ``get`` and ``select`` take a
+fast path that reads and decompresses every data block of the group, then
+keep the window. The readers page through a large group in windows, so a
+pass over a group of a few gigabytes decompressed it once per window: a
+5 GB bus log took hours, each window 30 seconds and 5 GB of memory. Here a
+window is read from the blocks that hold it, through asammdf's own fragment
+loader, which skips the blocks before the window without decompressing
+them. A read of the whole group keeps the fast path.
+
 ``install()`` wraps the functions where asammdf looks them up, so every read
 of a bus-logging MF4, eager, lazy or copied, gets the same values as the
 other formats. Every other signal and conversion reaches asammdf unchanged.
@@ -28,6 +38,7 @@ other formats. Every other signal and conversion reaches asammdf unchanged.
 from __future__ import annotations
 
 import functools
+import inspect
 
 import numpy as np
 
@@ -91,6 +102,107 @@ def install() -> None:
         blocks.ChannelConversion.convert = _without_negative_zero(
             _original(blocks.ChannelConversion.convert), linear
         )
+
+    _install_windowed_reads()
+
+
+def _install_windowed_reads() -> None:
+    """A window of records is read from the blocks that hold it."""
+    from asammdf import MDF
+    from asammdf.blocks.mdf_v4 import MDF4
+
+    get = _original(MDF4.get)
+    parameters = inspect.signature(get)
+
+    @functools.wraps(get)
+    def get_window_from_its_blocks(self, *args, **kwargs):
+        bound = parameters.bind(self, *args, **kwargs)
+        given = bound.arguments
+        record_offset = given.get("record_offset", 0)
+        record_count = given.get("record_count")
+        if given.get("data") is None and (record_offset or record_count is not None):
+            group_index, _channel = self._validate_channel_selection(
+                given.get("name", ""), given.get("group"), given.get("index")
+            )
+            given["data"] = window_fragment(
+                self, group_index, record_offset, record_count
+            )
+            given["record_offset"] = 0
+            given["record_count"] = None
+        return get(*bound.args, **bound.kwargs)
+
+    select = _original(MDF.select)
+
+    @functools.wraps(select)
+    def select_window_from_its_blocks(
+        self, channels, record_offset=0, raw=False, copy_master=True,
+        ignore_value2text_conversions=False, record_count=None, validate=False,
+    ):
+        if (
+            (record_offset or record_count is not None)
+            and record_count != 0
+            and _window_has_records(self._mdf, channels, record_offset)
+        ):
+            # asammdf's general path: the window's blocks of each group, a
+            # fragment at a time. A window past the end, or of no record,
+            # stays with asammdf's own select: its general path fails on one.
+            return self._select_fallback(
+                channels, record_offset, raw, copy_master,
+                ignore_value2text_conversions, record_count, validate,
+            )
+        return select(
+            self, channels, record_offset, raw, copy_master,
+            ignore_value2text_conversions, record_count, validate,
+        )
+
+    MDF4.get = get_window_from_its_blocks
+    MDF.select = select_window_from_its_blocks
+
+
+def _window_has_records(mdf, channels, record_offset: int) -> bool:
+    """The first channel's group has a record at *record_offset*. A channel
+    that cannot be found leaves the answer to asammdf's own select."""
+    try:
+        first = channels[0]
+        if isinstance(first, str):
+            name, group, index = first, None, None
+        else:
+            name, group, index = first
+        group_index, _channel = mdf._validate_channel_selection(name, group, index)
+        return record_offset < mdf.groups[group_index].channel_group.cycles_nr
+    except Exception:
+        return False
+
+
+def window_fragment(mdf, group_index: int, record_offset: int, record_count):
+    """The records [record_offset, record_offset + record_count) of a group
+    as one fragment, read from the blocks that hold them; *record_count*
+    None means to the end. ``get(data=...)`` then reads the channel from it.
+    """
+    from asammdf.blocks.utils import Fragment
+
+    group = mdf.groups[group_index]
+    datas, invalidations, counts, first = [], [], [], None
+    for fragment in mdf._load_data(
+        group, record_offset=record_offset, record_count=record_count
+    ):
+        # The loader fills one buffer for every fragment it yields: copy
+        # before asking for the next.
+        datas.append(bytes(fragment.data))
+        invalidations.append(
+            None if fragment.invalidation_data is None
+            else bytes(fragment.invalidation_data)
+        )
+        counts.append(fragment.record_count)
+        if first is None:
+            first = fragment.record_offset
+    if first is None:
+        return Fragment(b"", record_offset, 0, None)
+    invalidation = (
+        b"".join(invalidations) if all(i is not None for i in invalidations)
+        else None
+    )
+    return Fragment(b"".join(datas), first, sum(counts), invalidation)
 
 
 def _without_negative_zero(convert, linear: int):
