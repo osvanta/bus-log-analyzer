@@ -94,6 +94,23 @@ def _write_mf4(path, can_rows, lin_rows=()):
     return path
 
 
+def _write_mixed_mf4(path, can_rows):
+    """The CAN groups of _write_mf4 plus a group the recorder decoded itself.
+
+    A mixed file is the one asammdf's extraction still decodes: a log of raw
+    frames alone takes the BLF route (test_mf4_raw_frame_route.py).
+    """
+    _write_mf4(path, can_rows)
+    mdf = asammdf.MDF(str(path))
+    t = np.arange(200) * 0.05
+    mdf.append([asammdf.Signal(np.sin(t), t, name="Speed", unit="km/h"),
+                asammdf.Signal((t * 10).astype(np.uint8), t, name="Gear")],
+               acq_name="Recorder")
+    mdf.save(str(path), overwrite=True)
+    mdf.close()
+    return path
+
+
 def _write_blf(path, can_rows):
     with can.BLFWriter(str(path)) as writer:
         for timestamp, channel, payload in can_rows:
@@ -199,7 +216,8 @@ def test_sorting_the_trace_changes_no_decoded_signal(tmp_path, load, monkeypatch
 
 
 def test_the_recovery_path_also_gets_a_time_ordered_trace(tmp_path, load, monkeypatch):
-    path = _write_mf4(tmp_path / "two.mf4", _can_rows(400))
+    # A mixed file: only there does asammdf's extraction still run.
+    path = _write_mixed_mf4(tmp_path / "mixed.mf4", _can_rows(400))
     native = load(path)
 
     def broken(self, *args, **kwargs):

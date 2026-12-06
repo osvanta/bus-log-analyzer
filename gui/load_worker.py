@@ -401,7 +401,12 @@ class LoadWorker(QObject):
             store = SignalStore()
             self._live_store = store
 
-            if hasattr(reader, "iter_decoded_channel_arrays"):
+            # An MF4 of raw frames alone takes the bulk path below, as a BLF
+            # does; a mixed one keeps asammdf's extraction, which reads its
+            # recorder-decoded channels lazily beside the frames.
+            if hasattr(reader, "iter_decoded_channel_arrays") and not getattr(
+                reader, "decodes_from_raw_frames", False
+            ):
                 self._run_mdf_bus_arrays(reader, store)
             elif reader.has_raw_frames and hasattr(reader, "iter_frames_only"):
                 # Packed raw-frame read followed by one bulk vectorised decode.
@@ -661,6 +666,16 @@ class LoadWorker(QObject):
                     self.progress.emit(f"Reading frames: {index:,}...")
 
         self._check_cancel()
+        if getattr(reader, 'frames_in_group_order', False):
+            # The MF4 reader hands over one bus group at a time, so a file
+            # with a group per channel arrives channel by channel; the trace
+            # dialog's jump-to-time is a binary search that assumes time order.
+            try:
+                rfs.sort_by_time()
+            except Exception as exc:
+                self.progress.emit(
+                    f"WARNING: CAN Trace left in file order ({exc})"
+                )
         rfs.seal()
         # What the logger recorded about the bus, on the frames' time base.
         statuses = getattr(reader, 'bus_status', None)

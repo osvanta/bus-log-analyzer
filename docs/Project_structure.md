@@ -40,7 +40,7 @@ bus-log-analyzer/
 │   │   ├── asc_can_reader.py     # Direct classic CAN/CAN-FD/LIN ASC column-array parser
 │   │   ├── trc_can_reader.py     # PEAK trace (.trc) 1.0–3.0 column-array parser, written from PEAK's published format
 │   │   ├── mdf_reader.py         # Pre-decoded MDF batched arrays + CAN/LIN bus-logging probe
-│   │   ├── mdf_can_reader.py     # Native asammdf CAN+LIN bus extraction; python-can raw fallback
+│   │   ├── mdf_can_reader.py     # Bus-logging MF4: raw frames in bulk through the BLF decode path; asammdf extraction for mixed files
 │   │   ├── mdf_recovery.py       # Bounded, non-destructive recovery of a partially corrupt MF4, in a temporary copy
 │   │   └── csv_reader.py         # Wide and narrow CSV
 ├── gui/
@@ -265,6 +265,19 @@ empty measurement with no error and nothing to point at.
   a group of 200 MB or more, which made a 5 GB bus log take hours. Rerun
   `tests/test_asammdf_fixes.py` and `tests/test_asammdf_windowed_reads.py`
   after any asammdf upgrade.
+- **A bus-logging MF4 of raw frames alone loads as a BLF does.**
+  `MDFCANReader.iter_raw_batches` hands the `CAN_DataFrame` and `LIN_Frame`
+  groups to the loader in the BLF reader's column layout, a chunk of records
+  at a time, and `LoadWorker._run_can_raw_vectorized` decodes them in bulk
+  (`decodes_from_raw_frames`); the store is sorted by time, since the groups
+  arrive one after another. asammdf's `extract_bus_logging` read the file once
+  per database, once more for the frame lengths and once for the CAN Trace, in
+  asammdf's per-fragment Python. A mixed file -- raw frames beside channels the
+  recorder decoded -- keeps asammdf's extraction and its lazy reads. The
+  pre-scan behind "Scanning channels" reads the first 50,000 records of each
+  CAN group through asammdf with `process_bus_logging=False`: python-can's
+  `MF4Reader` let asammdf build its bus-logging map on open, which reads every
+  frame in the file. `tests/test_mf4_raw_frame_route.py`.
 - `blf_content.py` scans object types — stopping at the first CAN object, so a
   normal CAN log costs one container — and `reader_factory` refuses a BLF
   holding *neither* CAN nor LIN. That check runs **before** the database check:

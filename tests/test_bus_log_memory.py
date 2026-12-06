@@ -4,16 +4,19 @@
 #
 # Copyright (c) 2025-2026 Dinakaran Ganesan
 
-"""A bus-logging MF4 decodes through a DBC in memory that does not grow with it.
+"""A mixed bus-logging MF4 decodes through a DBC in memory that does not grow with it.
 
-asammdf still decodes, but its decoded file is left on disk and read a group
-at a time on first use; the CAN Trace is read in record chunks into mapped
-column files and merged into time order a block at a time; and no file is
-opened with asammdf's bus-logging map, which reads every frame. These tests
-hold each of those to what the in-memory path produced.
+asammdf still decodes a mixed file (raw frames beside channels the recorder
+decoded), but its decoded file is left on disk and read a group at a time on
+first use; the CAN Trace is read in record chunks into mapped column files and
+merged into time order a block at a time; and no file is opened with asammdf's
+bus-logging map, which reads every frame. These tests hold each of those to
+what the in-memory path produced. A log of raw frames alone takes the BLF
+route instead (test_mf4_raw_frame_route.py), its signals in memory as a BLF's.
 """
 from __future__ import annotations
 
+import gc
 import os
 import re
 import tracemalloc
@@ -33,7 +36,7 @@ asammdf = pytest.importorskip("asammdf")
 pytest.importorskip("can")
 
 from tests.test_mdf_trace_order import (  # noqa: E402
-    LIN_ID, START, _bus_group, _can_rows, _write_mf4,
+    LIN_ID, START, _can_rows, _write_mf4,
 )
 
 CAN1, CAN2 = (BusType.CAN, 1), (BusType.CAN, 2)
@@ -201,14 +204,12 @@ def _assert_same(want, got):
     assert timeless(want.diagnostics_text) == timeless(got.diagnostics_text)
 
 
-@pytest.mark.parametrize("mixed", [False, True])
 def test_a_bus_log_left_in_the_decoded_file_equals_one_read_in(
-    mixed, tmp_path, sample_dbc_path, monkeypatch
+    tmp_path, sample_dbc_path, monkeypatch
 ):
     import gui.load_worker as load_worker
 
-    path = tmp_path / "bus.mf4"
-    _write_mixed(path) if mixed else _write_mf4(path, _can_rows(300))
+    path = _write_mixed(tmp_path / "bus.mf4")
     with monkeypatch.context() as m:
         # The trace's shift and labels go a chunk at a time: many chunks here.
         m.setattr(load_worker, "_GROUP_CHUNK_ROWS", 7)
@@ -216,8 +217,7 @@ def test_a_bus_log_left_in_the_decoded_file_equals_one_read_in(
     series = [got.get_series(key) for key in got.all_keys()]
     assert series and all(isinstance(s, LazySignalSeries) for s in series)
     assert got.sample_cache.reads == 0
-    if mixed:
-        assert got.get_series("CH?::Recorder::Speed") is not None
+    assert got.get_series("CH?::Recorder::Speed") is not None
     with monkeypatch.context() as m:
         m.delattr(MDFCANReader, "open_decoded_sources")
         want = _load(path, sample_dbc_path)
@@ -228,18 +228,30 @@ def test_a_bus_log_left_in_the_decoded_file_equals_one_read_in(
 
 
 def test_closing_the_store_releases_the_bus_log(tmp_path, sample_dbc_path):
-    # A plain bus log. asammdf keeps the mixed file above open after close()
-    # until the cyclic collector runs, even for a bare open and close; the
-    # suite turns the collector off once a Qt test has run.
+    # A plain bus log takes the BLF route: no asammdf handle outlives the
+    # read, and nothing is left in a decoded file.
     path = _write_mf4(tmp_path / "bus.mf4", _can_rows(300))
+    store = _load(path, sample_dbc_path)
+    assert store.sample_cache is None
+    store.close()
+    store.raw_frame_store.close()
+    os.remove(path)          # Windows refuses while any handle is open
+
+
+def test_closing_the_store_releases_the_decoded_file(tmp_path, sample_dbc_path):
+    # asammdf keeps a mixed file open after close() until the cyclic
+    # collector runs, even for a bare open and close; the suite turns the
+    # collector off once a Qt test has run.
+    path = _write_mixed(tmp_path / "bus.mf4")
     store = _load(path, sample_dbc_path)
     next(iter(store._series_by_key.values())).values
     joined = store.sample_cache._source
     store.close()
     store.raw_frame_store.close()
-    os.remove(path)          # Windows refuses while any handle is open
     # asammdf's decoded file (its own temporary) is closed too.
     assert joined._dbc._mdf is None
+    gc.collect()
+    os.remove(path)          # Windows refuses while any handle is open
 
 
 def test_no_open_builds_the_bus_logging_map(tmp_path, sample_dbc_path, monkeypatch):
