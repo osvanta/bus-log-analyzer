@@ -48,6 +48,7 @@ class _FakeWorker:
         self.failed = _FakeSignal()
         self.tree_update = _FakeSignal()
         self.partial_ready = _FakeSignal()
+        self.cancelled = _FakeSignal()
 
     def moveToThread(self, _thread):
         pass

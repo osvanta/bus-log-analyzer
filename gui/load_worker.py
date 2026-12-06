@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from core.cancel import CancelToken, LoadCancelled
 from core.readers import reader_factory
 from core.readers.base import MeasurementReader
 from core.signal_store import ChoiceLabels, SampleCache, SignalStore
@@ -207,9 +208,11 @@ def _frame_keys(flags, channels, arb_ids):
     )
 
 
-def _group_frames_chunked(flags, channels, arb_ids, chunk_rows=None):
+def _group_frames_chunked(flags, channels, arb_ids, chunk_rows=None,
+                          cancel: CancelToken | None = None):
     """
     What ``_group_frames(_frame_keys(...))`` returns, in bounded memory.
+    *cancel*, when given, is looked at before each chunk.
 
     Two passes over the frame columns, a chunk at a time. The first numbers
     each key in the order it first appears and counts its frames; the second
@@ -232,6 +235,8 @@ def _group_frames_chunked(flags, channels, arb_ids, chunk_rows=None):
     numbers = scratch_array(n, np.uint32)
     counts = np.zeros(0, dtype=np.int64)
     for start, end in chunks:
+        if cancel is not None:
+            cancel.check()
         keys = _frame_keys(flags[start:end], channels[start:end], arb_ids[start:end])
         at = np.searchsorted(sorted_keys, keys)
         known = at < len(sorted_keys)
@@ -264,6 +269,8 @@ def _group_frames_chunked(flags, channels, arb_ids, chunk_rows=None):
     sort_idx = scratch_array(n, np.int64)
     cursor = boundaries[:-1].copy()
     for start, end in chunks:
+        if cancel is not None:
+            cancel.check()
         chunk_ranks = rank_of_number[numbers[start:end]]
         order = np.argsort(chunk_ranks, kind='stable')
         present, first, size = np.unique(
@@ -319,6 +326,8 @@ class LoadWorker(QObject):
     progress      = Signal(str)
     finished      = Signal(object)
     failed        = Signal(str)
+    # The load stopped at cancel()'s request; what it built is closed and gone.
+    cancelled     = Signal()
     # Nested payload uses integer/None channel keys, which Qt's QVariantMap
     # conversion cannot represent reliably. Keep it as an opaque Python object.
     tree_update   = Signal(object)
@@ -331,6 +340,11 @@ class LoadWorker(QObject):
     ) -> None:
         super().__init__()
         self._measurement_path = str(measurement_path)
+        # Set by cancel(), from any thread; looked at between the steps of
+        # the load, and given to a reader that looks at it in its own loops.
+        self._cancel = CancelToken()
+        # The store being built, for plots started while decoding.
+        self._live_store: SignalStore | None = None
 
         # Accept ChannelConfig directly or legacy single-DBC path string
         if isinstance(channel_config, ChannelConfig):
@@ -347,14 +361,35 @@ class LoadWorker(QObject):
             if paths:
                 self._dbc_path = paths[0]
 
+    def cancel(self) -> None:
+        """Stop the load at its next check; any thread may call this.
+
+        The worker then closes the store it was building and its temporary
+        files, and emits ``cancelled`` instead of ``finished`` or ``failed``.
+        A load that has already finished is not affected.
+        """
+        self._cancel.cancel()
+
+    @property
+    def cancel_token(self) -> CancelToken:
+        return self._cancel
+
+    def _check_cancel(self) -> None:
+        self._cancel.check()
+
     @Slot()
     def run(self) -> None:
         t_start = time.perf_counter()
+        store: SignalStore | None = None
         try:
             self.progress.emit("Initialising reader...")
             reader: MeasurementReader = reader_factory(
                 self._measurement_path, self._dbc_path
             )
+            # A reader with loops of its own looks at the same flag.
+            if isinstance(getattr(reader, "cancel", None), CancelToken):
+                reader.cancel = self._cancel
+            self._check_cancel()
             self.progress.emit(f"Source: {reader.source_description}")
             for msg in getattr(reader, "load_messages", []):
                 self.progress.emit(msg)
@@ -411,12 +446,37 @@ class LoadWorker(QObject):
             self.progress.emit(store.channel_summary_text())
             self.finished.emit(store)
 
+        except LoadCancelled:
+            # Not a failure: no dialog, no report. The half-built store and
+            # its temporary files go here, on the thread that made them.
+            try:
+                self._drop(store)
+            finally:
+                self._live_store = None
+                self.cancelled.emit()
         except Exception as exc:
             import traceback
             elapsed = time.perf_counter() - t_start
             self.failed.emit(
                 f"{exc}\n\n{traceback.format_exc()}\n\nFailed after {elapsed:.1f} s"
             )
+
+    @staticmethod
+    def _drop(store: SignalStore | None) -> None:
+        """Close a cancelled load's store: its sample file, its CAN Trace."""
+        if store is None:
+            return
+        frames = getattr(store, "raw_frame_store", None)
+        for close in (
+            getattr(frames, "close", None),
+            getattr(store, "close", None),
+        ):
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception:
+                pass
 
     def _share_reader_decoder(self, reader) -> None:
         """
@@ -493,22 +553,31 @@ class LoadWorker(QObject):
 
         if _batched:
             batch_number = 0
-            for (
-                batch_base_ts, batch_ts, batch_ch, batch_ids, batch_dlcs,
-                batch_dirs, batch_flags, batch_data,
-            ) in reader.iter_raw_batches(_RAW_BATCH_SIZE):
-                batch_number += 1
-                if base_ts is None:
-                    base_ts = float(batch_base_ts)
-                    store.base_ts = base_ts
-                rfs.append_raw_batch(
-                    batch_ts, batch_ch, batch_ids, batch_dlcs,
+            batches = reader.iter_raw_batches(_RAW_BATCH_SIZE)
+            try:
+                for (
+                    batch_base_ts, batch_ts, batch_ch, batch_ids, batch_dlcs,
                     batch_dirs, batch_flags, batch_data,
-                )
-                index += len(batch_ts)
-                if batch_number == 1 or batch_number % 8 == 0 \
-                        or len(batch_ts) < _RAW_BATCH_SIZE:
-                    self.progress.emit(f"Reading frames: {index:,}...")
+                ) in batches:
+                    self._check_cancel()
+                    batch_number += 1
+                    if base_ts is None:
+                        base_ts = float(batch_base_ts)
+                        store.base_ts = base_ts
+                    rfs.append_raw_batch(
+                        batch_ts, batch_ch, batch_ids, batch_dlcs,
+                        batch_dirs, batch_flags, batch_data,
+                    )
+                    index += len(batch_ts)
+                    if batch_number == 1 or batch_number % 8 == 0 \
+                            or len(batch_ts) < _RAW_BATCH_SIZE:
+                        self.progress.emit(f"Reading frames: {index:,}...")
+            finally:
+                # Left early, the reader stops its block decompression
+                # threads now, not when the generator is collected.
+                close = getattr(batches, "close", None)
+                if close is not None:
+                    close()
 
         elif _fast:
             # Zero-object fast path (Bottlenecks 1, 3, 4):
@@ -559,6 +628,7 @@ class LoadWorker(QObject):
                 if data_len:
                     batch_data[offset:offset + data_len] = data[:data_len]
                 if len(batch_ts) == _RAW_BATCH_SIZE:
+                    self._check_cancel()
                     flush_batch()
                 if index == 1 or index % _CAN_PROGRESS_INTERVAL == 0:
                     self.progress.emit(f"Reading frames: {index:,}...")
@@ -587,8 +657,10 @@ class LoadWorker(QObject):
                     decoded     = False,
                 )
                 if index == 1 or index % _CAN_PROGRESS_INTERVAL == 0:
+                    self._check_cancel()
                     self.progress.emit(f"Reading frames: {index:,}...")
 
+        self._check_cancel()
         rfs.seal()
         # What the logger recorded about the bus, on the frames' time base.
         statuses = getattr(reader, 'bus_status', None)
@@ -644,8 +716,9 @@ class LoadWorker(QObject):
             )
         else:
             sort_idx, boundaries = _group_frames_chunked(
-                flags_np, channels_np, arb_ids_np
+                flags_np, channels_np, arb_ids_np, cancel=self._cancel
             )
+        self._check_cancel()
 
         vec_dbcs: dict[int, VectorizedDBC] = {}
         decoded_total    = 0
@@ -748,6 +821,7 @@ class LoadWorker(QObject):
             has_results = False
             failed = False
             for group_idx in slices:
+                self._check_cancel()
                 try:
                     # Only the bytes the decoder reads: the whole message
                     # until its fast path is verified, then just the bytes its
@@ -864,6 +938,7 @@ class LoadWorker(QObject):
         # unmatched because decoding has not happened yet).
         store.decoded_frames   = decoded_total
         store.unmatched_frames = n - decoded_total
+        self._check_cancel()
         # Groups are decoded one frame ID at a time, so a signal fed by
         # several IDs holds one sweep per ID until it is reordered.
         store.sort_merged_series()
@@ -935,6 +1010,8 @@ class LoadWorker(QObject):
 
         decoded_total = 0
         for i in range(n):
+            if i % _CAN_PROGRESS_INTERVAL == 0:
+                self._check_cancel()
             ch_byte = int(channels_np[i])
             ch      = None if ch_byte == 255 else ch_byte
             decoder = decoder_map.get(ch) or decoder_map.get(None)
@@ -1053,12 +1130,14 @@ class LoadWorker(QObject):
             if index % _CAN_PLOT_INTERVAL == 0:
                 self.partial_ready.emit()
             if index == 1 or index % _CAN_PROGRESS_INTERVAL == 0:
+                self._check_cancel()
                 self.progress.emit(
                     f"Processed {index:,} frames | "
                     f"signals: {len(store._series_by_key):,} | "
                     f"samples: {store.total_samples:,}"
                 )
 
+        self._check_cancel()
         # Final flush — guarantees the tree reflects everything we saw, even
         # when the last new signal appeared between intervals.
         if store.is_tree_dirty():
@@ -1185,6 +1264,7 @@ class LoadWorker(QObject):
             data_rows,
         ):
             nonlocal trace_frames
+            self._check_cancel()
             trace_store.append_numpy_batch(
                 timestamps,
                 channels,
@@ -1199,6 +1279,9 @@ class LoadWorker(QObject):
         last_progress = [-1]
 
         def on_extract_progress(current, total):
+            # Raised here, the cancel ends asammdf's extraction between
+            # two fragments of the file.
+            self._check_cancel()
             if total:
                 pct = int(current * 100 / total)
                 if pct >= last_progress[0] + 5 or current == total:
@@ -1276,11 +1359,17 @@ class LoadWorker(QObject):
             else:
                 for meta, ts_arr, num_arr, disp_list in \
                         reader.iter_decoded_channel_arrays(cfg, **iterator_kwargs):
+                    self._check_cancel()
                     if len(ts_arr) == 0:
                         continue
                     arrays.append((meta, ts_arr, num_arr, disp_list))
                     first = float(ts_arr[0])
                     base_ts = first if base_ts is None else min(base_ts, first)
+        except LoadCancelled:
+            # Not a reason to fall back: the trace read so far goes too.
+            if trace_store is not None:
+                trace_store.close()
+            raise
         except Exception as exc:
             if trace_store is not None:
                 trace_store.close()
@@ -1292,6 +1381,7 @@ class LoadWorker(QObject):
             return
 
         try:
+            self._check_cancel()
             self._finish_mdf_bus_arrays(
                 reader, store, cfg, stage_start, arrays, lazy, base_ts,
                 trace_store, trace_frames, trace_message_names, metadata_keys,
@@ -1299,6 +1389,10 @@ class LoadWorker(QObject):
         except BaseException:
             if lazy is not None and store.sample_cache is None:
                 lazy.source.close()
+            # The trace is the store's to close once it is attached; before
+            # that it is this method's.
+            if trace_store is not None and store.raw_frame_store is not trace_store:
+                trace_store.close()
             raise
 
     def _finish_mdf_bus_arrays(
@@ -1340,6 +1434,7 @@ class LoadWorker(QObject):
                 self.progress.emit(
                     f"WARNING: CAN Trace left in file order ({exc})"
                 )
+            self._check_cancel()
         if (
             trace_store is not None
             and trace_frames
@@ -1362,6 +1457,7 @@ class LoadWorker(QObject):
                 else min(base_ts, trace_base_ts)
             )
             for start in range(0, trace_frames, _GROUP_CHUNK_ROWS):
+                self._check_cancel()
                 timestamps_np[start:start + _GROUP_CHUNK_ROWS] -= base_ts
 
             # Mark raw rows decoded and attach their message names in one
@@ -1412,6 +1508,7 @@ class LoadWorker(QObject):
 
                     # A chunk at a time: no per-frame array of the log's length.
                     for start in range(0, trace_frames, _GROUP_CHUNK_ROWS):
+                        self._check_cancel()
                         end = min(trace_frames, start + _GROUP_CHUNK_ROWS)
                         chunk_flags = flags_np[start:end]
                         frame_keys = (
@@ -1457,6 +1554,7 @@ class LoadWorker(QObject):
 
         total = signal_count
         import_start = time.perf_counter()
+        self._check_cancel()
         if lazy is not None:
             self.progress.emit(
                 f"Listing {total:,} decoded signals; each is read from the "
@@ -1483,6 +1581,7 @@ class LoadWorker(QObject):
             )
         time_axis = _TimeAxis()
         for meta, ts_arr, num_arr, disp_list in arrays:
+            self._check_cancel()
             channel, message_name, message_id, signal_name, unit = meta
             store.add_series_bulk(
                 channel=channel,
@@ -1502,6 +1601,7 @@ class LoadWorker(QObject):
             store.decoded_frames = trace_decoded_frames
             store.unmatched_frames = trace_frames - trace_decoded_frames
 
+        self._check_cancel()
         # asammdf yields one group per frame ID; see sort_merged_series().
         store.sort_merged_series()
         import_elapsed = time.perf_counter() - import_start
@@ -1569,6 +1669,7 @@ class LoadWorker(QObject):
             # memory a measurement needs no longer follows its size.
             source = open_sample_source()
             try:
+                self._check_cancel()
                 on_metadata_ready(source.metadata_rows())
                 base_ts = source.first_timestamp()
                 store.base_ts = 0.0 if base_ts is None else base_ts
@@ -1599,6 +1700,7 @@ class LoadWorker(QObject):
         time_axis = _TimeAxis()
         for (grp_name, ch_name, unit), ts_arr, num_arr, disp_list in \
                 array_iter:
+            self._check_cancel()
             ch_count += 1
             n = len(ts_arr)
             if n == 0:
@@ -1628,6 +1730,7 @@ class LoadWorker(QObject):
                     f"Loaded {ch_count:,} channels | samples: {store.total_samples:,}"
                 )
 
+        self._check_cancel()
         store.sort_merged_series()
         self.tree_update.emit(store.build_tree_payload())
         self.partial_ready.emit()
@@ -1673,6 +1776,7 @@ class LoadWorker(QObject):
         for chunk, (first_ts, shared_ts, chunk_signals) in enumerate(
             reader.iter_signal_chunks()
         ):
+            self._check_cancel()
             if base_ts is None:
                 base_ts = first_ts
                 store.base_ts = base_ts
@@ -1713,6 +1817,7 @@ class LoadWorker(QObject):
                 f"Processed {rows:,} records | signals: {len(signals):,}"
             )
 
+        self._check_cancel()
         for key in order:
             meta, own_ts, value_parts, labels = signals[key]
             channel, message_name, message_id, signal_name, unit = meta
@@ -1760,9 +1865,11 @@ class LoadWorker(QObject):
             if index % _CAN_PLOT_INTERVAL == 0:
                 self.partial_ready.emit()
             if index == 1 or index % _CAN_PROGRESS_INTERVAL == 0:
+                self._check_cancel()
                 self.progress.emit(
                     f"Processed {index:,} records | samples: {store.total_samples:,}"
                 )
+        self._check_cancel()
         store.normalize_timestamps(already_normalized=True)
         store.diagnostics_text = (
             store.channel_summary_text()
