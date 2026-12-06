@@ -205,7 +205,7 @@ class _FakeThread:
 
 class _FakeWorker:
     def __init__(self, *_args, **_kwargs):
-        for name in ('progress', 'finished', 'failed', 'tree_update', 'partial_ready'):
+        for name in ('progress', 'finished', 'failed', 'tree_update', 'partial_ready', 'cancelled'):
             setattr(self, name, _FakeSignal())
 
     def moveToThread(self, _thread):

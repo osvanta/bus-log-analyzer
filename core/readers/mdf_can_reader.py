@@ -37,6 +37,7 @@ import can
 import numpy as np
 
 from core.bus_types import BusType
+from core.cancel import NOT_CANCELLED, CancelToken
 from core.models import RawFrame, DecodedSignalSample
 from core.dbc_decoder import (
     DBCDecoder,
@@ -86,9 +87,10 @@ def _record_chunks(source, group_idx, index, group):
         )
 
 
-def _bus_channels(mdf) -> dict[str, list[int]]:
+def _bus_channels(mdf, cancel: CancelToken = NOT_CANCELLED) -> dict[str, list[int]]:
     """
     The CAN and LIN bus channels in a bus log, read a chunk at a time.
+    *cancel* is looked at before each chunk.
 
     asammdf builds a bus-logging map while opening a file unless told not to
     (``process_bus_logging=False``), from per-frame arrays of each whole
@@ -125,6 +127,7 @@ def _bus_channels(mdf) -> dict[str, list[int]]:
                 channels["LIN"].add(1)
         for bus, channel_name in reads:
             for offset in range(0, cycles, _TRACE_CHUNK_RECORDS):
+                cancel.check()
                 values = mdf.get(
                     channel_name,
                     group=group_idx,
@@ -357,6 +360,11 @@ class MDFCANReader:
             f"{fmt} bus log + DBC  ({self._path.name} / {self._dbc_path.name})"
         )
         self.load_warnings: list[str] = []
+        # The load's cancel flag, once it has one: looked at between the
+        # windows of records of every pass over the file (the bus-channel
+        # scan, asammdf's extraction, the CAN Trace read, the short-frame
+        # scan), each of which stops at the next look with LoadCancelled.
+        self.cancel: CancelToken = NOT_CANCELLED
         self.load_messages: list[str] = [
             f"MDF bus logging: opening {fmt} file (raw CAN frames)…",
             f"DBC: {self._dbc_path.name}",
@@ -567,6 +575,13 @@ class MDFCANReader:
         raw_future = None
         self.raw_trace_error = ""
         self.dbc_extraction_failed = False
+
+        def checked_progress(current, total):
+            # asammdf calls this between two fragments of a group; a
+            # LoadCancelled raised here ends the extraction there.
+            self.cancel.check()
+            if progress is not None:
+                progress(current, total)
         try:
             try:
                 source = asammdf.MDF(
@@ -648,7 +663,7 @@ class MDFCANReader:
             # database and the fallback database from both decoding the same bus.
             if channel_config is not None:
                 try:
-                    bus_channels = _bus_channels(source)
+                    bus_channels = _bus_channels(source, self.cancel)
                     for bus in (BusType.CAN, BusType.LIN):
                         discovered = bus_channels.get(bus.value, ())
                         concrete = []
@@ -664,7 +679,7 @@ class MDFCANReader:
                 extracted = source.extract_bus_logging(
                     database_files=databases,
                     ignore_value2text_conversion=False,
-                    progress=progress,
+                    progress=checked_progress,
                 )
             except Exception as exc:
                 # Recorder-decoded engineering groups are independent of the
@@ -876,16 +891,23 @@ class MDFCANReader:
 
     def _load_raw_frame_arrays(self, asammdf, callback) -> int:
         raw_source = None
+
+        def checked(*columns):
+            # On the trace thread: a LoadCancelled raised here ends the read
+            # at this window of records, and the thread with it.
+            self.cancel.check()
+            callback(*columns)
+
         try:
             raw_source = asammdf.MDF(
                 str(self._path), use_display_names=False,
                 process_bus_logging=False,
             )
             total = self._emit_raw_frame_arrays(
-                raw_source, callback, self._record_channel_error
+                raw_source, checked, self._record_channel_error
             )
             total += self._emit_raw_lin_frame_arrays(
-                raw_source, callback, self._record_channel_error
+                raw_source, checked, self._record_channel_error
             )
             return total
         finally:
@@ -1162,7 +1184,7 @@ class MDFCANReader:
         if not group_keys:
             return short
 
-        found = self._short_raw_frames(source, messages)
+        found = self._short_raw_frames(source, messages, self.cancel)
         for key, (_times, lengths, own) in found.items():
             name, length, _limit = messages[key]
             count = int(((lengths < length) & own).sum())
@@ -1189,7 +1211,7 @@ class MDFCANReader:
 
     @staticmethod
     def _short_raw_frames(
-        source, messages
+        source, messages, cancel: CancelToken = NOT_CANCELLED
     ) -> dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """
         By key of *messages*: its raw frames shorter than its limit, and for
@@ -1248,6 +1270,7 @@ class MDFCANReader:
                 continue
             cycles = int(getattr(group.channel_group, "cycles_nr", 0) or 0)
             for offset in range(0, cycles, _TRACE_CHUNK_RECORDS):
+                cancel.check()
                 # The columns and their time stamps in one pass over the
                 # records; the payloads are never read.
                 signals = source.select(

@@ -3218,8 +3218,10 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.cancelled.connect(self._on_worker_cancelled)
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
+        self._worker.cancelled.connect(self._thread.quit)
         # Streaming: update tree and plots while decoding
         self._worker.tree_update.connect(self._on_tree_update)
         self._worker.partial_ready.connect(self._on_partial_ready)
@@ -3814,7 +3816,13 @@ class MainWindow(QMainWindow):
 
     def _on_worker_finished(self, store: SignalStore) -> None:
         if self._closing:
-            return  # nothing left to show it in
+            # Finished just before the close's cancel reached it: nothing is
+            # left to show it in, and its files go with it.
+            frames = getattr(store, 'raw_frame_store', None)
+            if frames is not None:
+                frames.close()
+            store.close()
+            return
         self.store = store
         self._update_action_states()
         # Expose store immediately so pending plots and post-decode plots work
@@ -3870,6 +3878,11 @@ class MainWindow(QMainWindow):
             )
         else:
             self._update_status('Decode complete', 'Select signal(s) and plot them by double-click, right-click, drag, or Space.')
+
+    def _on_worker_cancelled(self) -> None:
+        """The load stopped at the close's request: the one line it leaves."""
+        self._log('Decode cancelled: the window was closed while the measurement was loading.')
+        self._append_debug_runtime('\nLOAD + DECODE RESULT: CANCELLED (window closed)')
 
     def _on_worker_failed(self, error_message: str) -> None:
         self._log(f'ERROR: {error_message}')
@@ -4028,12 +4041,17 @@ class MainWindow(QMainWindow):
             return
         # Every worker thread is a child of this window, and Qt terminates the
         # application when one is destroyed while it runs. None can be
-        # stopped part-way, so a close during Decode, a calculation or
+        # stopped from outside, so a close during Decode, a calculation or
         # an inspection hides the window at once, drops what the work still
-        # produces, and completes once the last thread has stopped.
+        # produces, and completes once the last thread has stopped. A load is
+        # asked to stop as well: it ends at its next check, within seconds
+        # on the largest file, instead of running on behind a closed window.
         if self._running_threads():
             self._closing = True
             self._calc_queue.clear()
+            worker = self._worker
+            if worker is not None:
+                worker.cancel()
             for widget in (self, *self.findChildren(QWidget)):
                 if widget.isWindow() and widget.isVisible():
                     widget.hide()
