@@ -29,6 +29,7 @@ as stored in the MDF file (Vector / ASAM convention is 1-based).
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 from pathlib import Path
 from typing import Iterator
 import re
@@ -63,8 +64,49 @@ _CAN_FRAME_ROOTS = {
     "CAN_RemoteFrame": FLAG_REMOTE,
 }
 
+#: Every bus event structure the raw-frame route reads.
+_FRAME_ROOTS = frozenset(_CAN_FRAME_ROOTS) | {"LIN_Frame"}
+
 #: Raw frame records read per get(): a CAN FD record is up to about 80 bytes.
 _TRACE_CHUNK_RECORDS = 1 << 20
+#: A raw frame store row holds this many payload bytes.
+_ROW_BYTES = 64
+
+
+def _frame_batches(
+    base_ts, batch_size, timestamps, channels, arb_ids, dlcs, directions,
+    flags, data_rows,
+):
+    """Yield one chunk of frame columns as BLF-layout batches.
+
+    Time stamps relative to *base_ts*, the payload widened to a 64-byte row
+    and flattened, every column a NumPy array; see BLFReaderService.
+    """
+    count = len(timestamps)
+    if count == 0:
+        return
+    rows = np.asarray(data_rows, dtype=np.uint8)
+    if rows.ndim == 1:
+        rows = rows.reshape(count, -1)
+    width = min(int(rows.shape[1]), _ROW_BYTES)
+    block = np.zeros((count, _ROW_BYTES), dtype=np.uint8)
+    block[:, :width] = rows[:, :width]
+    columns = (
+        np.asarray(timestamps, dtype=np.float64) - base_ts,
+        np.asarray(channels, dtype=np.uint8),
+        np.asarray(arb_ids, dtype=np.uint32),
+        np.asarray(dlcs, dtype=np.uint8),
+        np.asarray(directions, dtype=np.uint8),
+        np.asarray(flags, dtype=np.uint8),
+    )
+    for start in range(0, count, batch_size):
+        end = min(count, start + batch_size)
+        yield (
+            base_ts, *(column[start:end] for column in columns),
+            block[start:end].reshape(-1),
+        )
+
+
 #: asammdf's read fragment for DBC extraction; see _bus_decode().
 _EXTRACT_FRAGMENT_BYTES = 64 << 20
 
@@ -331,13 +373,24 @@ class MDFCANReader:
     Reads an ASAM MDF4 bus logging file and decodes signals with a
     :class:`DBCDecoder`.
 
-    ``python-can`` ``MF4Reader`` yields ``can.Message`` objects, so the
-    frame-to-RawFrame conversion is identical to :class:`ASCCANReader`.
+    Two routes, chosen when the reader is made (``decodes_from_raw_frames``):
+
+    - A log of raw frames alone: :meth:`iter_raw_batches` hands the
+      ``CAN_DataFrame`` and ``LIN_Frame`` groups to the loader as the BLF
+      reader does, in NumPy columns, and the loader decodes them in bulk --
+      one pass over the file.
+    - A mixed file, raw frames beside channels the recorder decoded itself:
+      asammdf's ``extract_bus_logging`` (:meth:`open_decoded_sources`), with
+      the recorder's channels and the decoded signals read lazily.
+
+    ``python-can``'s ``MF4Reader`` remains behind :meth:`iter_raw_tuples` and
+    :meth:`iter_frames_only`, the per-frame protocol the other readers share.
 
     Attributes
     ----------
     source_description : str
     has_raw_frames : bool  — always ``True``
+    decodes_from_raw_frames : bool
     """
 
     has_raw_frames: bool = True
@@ -359,6 +412,14 @@ class MDFCANReader:
         self.source_description = (
             f"{fmt} bus log + DBC  ({self._path.name} / {self._dbc_path.name})"
         )
+        # A log of raw frames alone is decoded as a BLF is: its frames read
+        # once into the raw frame store, in bulk, and decoded there with
+        # NumPy. A mixed file, whose recorder-decoded channels asammdf reads
+        # lazily beside the frames, keeps asammdf's extraction.
+        content = MDFReader.content_info(self._path)
+        self.decodes_from_raw_frames = (
+            content.has_raw_bus and not content.has_decoded_signals
+        )
         self.load_warnings: list[str] = []
         # The load's cancel flag, once it has one: looked at between the
         # windows of records of every pass over the file (the bus-channel
@@ -368,6 +429,8 @@ class MDFCANReader:
         self.load_messages: list[str] = [
             f"MDF bus logging: opening {fmt} file (raw CAN frames)…",
             f"DBC: {self._dbc_path.name}",
+            "Fast path: raw frames read in bulk and decoded with NumPy, as a BLF is."
+            if self.decodes_from_raw_frames else
             "Fast path: asammdf native one-pass bus extraction.",
         ] + decoder_messages
 
@@ -454,6 +517,73 @@ class MDFCANReader:
                 direction=("Rx", "Tx", "Unknown")[direction],
             )
 
+    #: The frames arrive one bus group at a time, so a file with a group per
+    #: channel is not in time order across groups: the loader sorts the store.
+    frames_in_group_order: bool = True
+
+    def iter_raw_batches(self, batch_size: int = 16_384):
+        """Yield the raw CAN and LIN frames as the BLF reader yields them.
+
+        ``(base_ts, timestamps, channels, arb_ids, dlcs, directions, flags,
+        data_block)``: NumPy columns, time stamps relative to *base_ts* -- the
+        earliest first time stamp of the bus groups -- and 64 payload bytes a
+        row, in batches of at most *batch_size* rows. The records are read a
+        chunk at a time (_TRACE_CHUNK_RECORDS), each from its own blocks, so a
+        group holding every frame of a long log is never held whole.
+
+        This is the route of a log of raw frames alone: the loader drains the
+        batches into the raw frame store and decodes them with NumPy, as it
+        does a BLF, instead of asammdf's extraction, which read the file once
+        per database and then once more for the frame lengths. A group that
+        cannot be read is reported in load_warnings and left out, as the CAN
+        Trace has always had it.
+        """
+        try:
+            import asammdf
+        except ImportError as exc:
+            raise MDFCANReadError("asammdf is required for MF4 bus decoding.") from exc
+        if not self._path.exists():
+            raise MDFCANReadError(f"MDF file not found: {self._path}")
+        source, recovery_path = self._open_source(asammdf)
+        try:
+            base_ts = self._first_bus_timestamp(source)
+            if base_ts is None:
+                return
+            columns = itertools.chain(
+                self._raw_frame_columns(source, self._record_channel_error),
+                self._raw_lin_frame_columns(source, self._record_channel_error),
+            )
+            for chunk in columns:
+                yield from _frame_batches(base_ts, batch_size, *chunk)
+        finally:
+            try:
+                source.close()
+            except Exception:
+                pass
+            remove_recovery_copy(recovery_path)
+
+    @staticmethod
+    def _first_bus_timestamp(source) -> float | None:
+        """The earliest first time stamp of the CAN and LIN frame groups."""
+        first = None
+        for group_idx, group in enumerate(source.groups):
+            names = {getattr(channel, "name", "") for channel in group.channels}
+            if not names & _FRAME_ROOTS:
+                continue
+            cycles = int(
+                getattr(getattr(group, "channel_group", None), "cycles_nr", 0) or 0
+            )
+            if cycles <= 0:
+                continue
+            try:
+                master = source.get_master(group_idx, record_offset=0, record_count=1)
+            except Exception:
+                continue
+            if len(master):
+                value = float(master[0])
+                first = value if first is None else min(first, value)
+        return first
+
     def iter_decoded_channel_arrays(
         self,
         channel_config,
@@ -536,6 +666,31 @@ class MDFCANReader:
             signals,
         )
 
+    def _open_source(self, asammdf):
+        """Open the file with asammdf, or a bounded copy of a damaged one.
+
+        Returns the handle and the copy's path (None when the file opened as
+        it is); the copy's warnings go to load_warnings. The bus-logging map
+        asammdf builds on open is left unbuilt: it reads every frame of every
+        bus group, and nothing here needs it.
+        """
+        try:
+            source = asammdf.MDF(
+                str(self._path), use_display_names=False,
+                process_bus_logging=False,
+            )
+            return source, None
+        except Exception as original_exc:
+            recovery_path, warnings = make_bounded_mdf4_copy(self._path)
+            if recovery_path is None:
+                raise original_exc
+            self.load_warnings.extend(warnings)
+            source = asammdf.MDF(
+                str(recovery_path), use_display_names=False,
+                process_bus_logging=False,
+            )
+            return source, recovery_path
+
     def _bus_decode(
         self,
         channel_config,
@@ -583,20 +738,7 @@ class MDFCANReader:
             if progress is not None:
                 progress(current, total)
         try:
-            try:
-                source = asammdf.MDF(
-                    str(self._path), use_display_names=False,
-                    process_bus_logging=False,
-                )
-            except Exception as original_exc:
-                recovery_path, warnings = make_bounded_mdf4_copy(self._path)
-                if recovery_path is None:
-                    raise original_exc
-                self.load_warnings.extend(warnings)
-                source = asammdf.MDF(
-                    str(recovery_path), use_display_names=False,
-                    process_bus_logging=False,
-                )
+            source, recovery_path = self._open_source(asammdf)
             active_path = recovery_path or self._path
             # asammdf decodes a raw group a fragment at a time, holding a few
             # times the fragment in memory; its default 256 MB fragment made
@@ -919,13 +1061,26 @@ class MDFCANReader:
 
     @staticmethod
     def _emit_raw_frame_arrays(source, callback, channel_error=None) -> int:
-        """Read each MDF ``CAN_DataFrame`` group as one structured array.
+        """Hand each chunk of the CAN frame groups to *callback*.
 
+        The columns of :meth:`_raw_frame_columns`; returns the frames handed.
+        """
+        total = 0
+        for columns in MDFCANReader._raw_frame_columns(source, channel_error):
+            callback(*columns)
+            total += len(columns[0])
+        return total
+
+    @staticmethod
+    def _raw_frame_columns(source, channel_error=None):
+        """Yield each MDF ``CAN_DataFrame`` group a chunk of records at a time.
+
+        As ``(timestamps, channels, arb_ids, dlcs, directions, flags,
+        data_rows)`` NumPy columns, the payload rows as the file holds them.
         ``CAN_ErrorFrame`` and ``CAN_RemoteFrame`` groups (ASAM MDF bus
         logging) are read the same way, their frames flagged FLAG_ERROR and
         FLAG_REMOTE; neither carries data, and either may lack the ID.
         """
-        total = 0
         for group_idx, group in enumerate(source.groups):
             parent_idx = root = None
             for channel_idx, channel in enumerate(group.channels):
@@ -992,7 +1147,7 @@ class MDFCANReader:
                     if brs is not None:
                         flags |= (np.asarray(brs, dtype=np.uint8) & np.uint8(1)) * np.uint8(FLAG_BRS)
 
-                    callback(
+                    yield (
                         timestamps,
                         channels,
                         arb_ids,
@@ -1001,17 +1156,28 @@ class MDFCANReader:
                         flags,
                         data_rows,
                     )
-                    total += len(timestamps)
             except Exception as exc:
                 if channel_error is None:
                     raise
                 channel_error(group_name, root, exc)
-        return total
 
     @staticmethod
     def _emit_raw_lin_frame_arrays(source, callback, channel_error=None) -> int:
+        """Hand each chunk of the LIN frame groups to *callback*.
+
+        The columns of :meth:`_raw_lin_frame_columns`; returns the frames handed.
         """
-        Read each MDF ``LIN_Frame`` group as one structured array.
+        total = 0
+        for columns in MDFCANReader._raw_lin_frame_columns(source, channel_error):
+            callback(*columns)
+            total += len(columns[0])
+        return total
+
+    @staticmethod
+    def _raw_lin_frame_columns(source, channel_error=None):
+        """
+        Yield each MDF ``LIN_Frame`` group a chunk of records at a time, as
+        the columns of :meth:`_raw_frame_columns`.
 
         LIN frames go into the same trace store as CAN rather than a store of
         their own: a 6-bit LIN ID fits the uint32 arbitration-ID column, a LIN
@@ -1023,7 +1189,6 @@ class MDFCANReader:
         standard-ID, non-FD, and the ASAM LIN_Frame structure has no Dir field,
         so direction is reported as Unknown rather than invented.
         """
-        total = 0
         for group_idx, group in enumerate(source.groups):
             parent_idx = None
             for channel_idx, channel in enumerate(group.channels):
@@ -1075,7 +1240,7 @@ class MDFCANReader:
 
                     flags = np.full(count, FLAG_LIN, dtype=np.uint8)
 
-                    callback(
+                    yield (
                         timestamps,
                         channels,
                         arb_ids,
@@ -1084,12 +1249,10 @@ class MDFCANReader:
                         flags,
                         data_rows,
                     )
-                    total += count
             except Exception as exc:
                 if channel_error is None:
                     raise
                 channel_error(group_name, "LIN_Frame", exc)
-        return total
 
     @staticmethod
     def _repeated_j1939_senders(extracted, j1939_groups) -> dict[int, tuple]:

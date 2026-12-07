@@ -22,7 +22,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
@@ -78,6 +77,26 @@ def bus_mf4(tmp_path_factory) -> Path:
                 timestamp=1_700_000_000 + ns * 1e-9, arbitration_id=arb_id,
                 data=payload, is_extended_id=False, channel=0,
             ))
+    return path
+
+
+@pytest.fixture(scope="module")
+def mixed_mf4(bus_mf4, tmp_path_factory) -> Path:
+    """bus_mf4's frames beside a channel the recorder decoded itself: the
+    file asammdf's extraction still decodes. A log of raw frames alone takes
+    the BLF route (test_mf4_raw_frame_route.py)."""
+    import shutil
+
+    import numpy as np
+    asammdf = pytest.importorskip("asammdf")
+    path = tmp_path_factory.mktemp("cancel") / "mixed.mf4"
+    shutil.copy(bus_mf4, path)
+    mdf = asammdf.MDF(str(path))
+    t = np.arange(200) * 0.05
+    mdf.append([asammdf.Signal(np.sin(t), t, name="Speed", unit="km/h")],
+               acq_name="Recorder")
+    mdf.save(str(path), overwrite=True)
+    mdf.close()
     return path
 
 
@@ -229,12 +248,49 @@ def test_a_cancel_during_a_csv_read_leaves_no_store(wide_csv_path, own_temp, mon
     assert sorted(path.name for path in own_temp.iterdir()) == []
 
 
-def test_a_cancel_during_an_mf4_bus_decode_ends_asammdf_and_the_trace(
+def test_a_cancel_during_a_raw_mf4_read_stops_at_the_next_check(
     bus_mf4, sample_dbc_path, own_temp, monkeypatch
 ):
+    """A log of raw frames alone is read in batches as a BLF is; the cancel
+    is looked at between them, and the reader's asammdf handle goes with the
+    batches when the loader leaves them early."""
     import gui.load_worker as load_worker
 
     worker, ended = _worker(bus_mf4, str(sample_dbc_path))
+    readers = []
+    open_reader = load_worker.reader_factory
+
+    def factory(*args):
+        reader = open_reader(*args)
+        readers.append(reader)
+        return reader
+
+    monkeypatch.setattr(load_worker, "reader_factory", factory)
+
+    held = []
+
+    def cancel_once_reading(message):
+        _hold_store(worker, held)
+        if message.startswith("Reading frames:"):
+            worker.cancel()
+
+    worker.progress.connect(cancel_once_reading)
+    worker.run()
+
+    assert ended == {"finished": [], "failed": [], "cancelled": [True]}
+    assert len(held) == 1
+    assert readers[0].decodes_from_raw_frames
+    assert readers[0].cancel is worker.cancel_token
+    gc.collect()
+    assert sorted(path.name for path in own_temp.iterdir()) == []
+
+
+def test_a_cancel_during_an_mf4_bus_decode_ends_asammdf_and_the_trace(
+    mixed_mf4, sample_dbc_path, own_temp, monkeypatch
+):
+    import gui.load_worker as load_worker
+
+    worker, ended = _worker(mixed_mf4, str(sample_dbc_path))
     readers = []
     open_reader = load_worker.reader_factory
 

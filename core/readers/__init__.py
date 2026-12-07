@@ -138,9 +138,18 @@ def prescan_measurement(
     if progress:
         progress("Scanning measurement for channels…")
 
-    # CAN comes from python-can's readers, which handle BLF, ASC and the
-    # CAN_DataFrame groups of an MF4 uniformly.
-    if not is_mdf or content.has_raw_can:
+    # CAN comes from python-can's readers for BLF and ASC. An MF4's
+    # CAN_DataFrame groups are read through asammdf directly: python-can's
+    # MF4Reader opens the file with asammdf's bus-logging map, which is built
+    # by reading every frame in the file -- half a minute for a 5 GB log --
+    # before the first of the 50,000 frames this scan looks at.
+    if is_mdf:
+        if content.has_raw_can:
+            try:
+                _prescan_can_frames(path, ids_per_channel)
+            except Exception:
+                pass
+    else:
         can_channels: set[int] = set()
         can_ids: dict[int, set[int]] = {}
         try:
@@ -235,6 +244,92 @@ def _prescan_trc(path: str, ids_per_channel: dict[BusChannel, set[int]]) -> None
             break
 
 
+def _frame_field(samples, root: str, suffix: str):
+    """The ``<root>.<suffix>`` column of a bus event structure, or None.
+
+    A logger may prefix the member names differently from the standard, so a
+    member ending in ``.<suffix>`` is taken when the exact name is absent.
+    """
+    names = samples.dtype.names or ()
+    exact = f"{root}.{suffix}"
+    if exact in names:
+        return samples[exact]
+    match = next((n for n in names if n.endswith(f".{suffix}")), None)
+    return samples[match] if match else None
+
+
+def _first_frame_records(mdf, group_idx: int, group, root: str):
+    """The first ``_PRESCAN_LIMIT`` records of *group*'s *root* structure.
+
+    None when the group has no such structure channel. ``record_count``
+    bounds the read the same way ``_PRESCAN_LIMIT`` bounds the python-can
+    loop, so a huge recording stays sub-second: the records are read from
+    their own blocks, not the whole group.
+    """
+    import numpy as np
+
+    parent_idx = next(
+        (
+            idx for idx, channel in enumerate(group.channels)
+            if (getattr(channel, "name", "") or "") == root
+        ),
+        None,
+    )
+    if parent_idx is None:
+        return None
+    signal = mdf.get(
+        group=group_idx,
+        index=parent_idx,
+        raw=True,
+        record_count=_PRESCAN_LIMIT,
+    )
+    return np.asarray(signal.samples)
+
+
+def _prescan_can_frames(
+    path: str,
+    ids_per_channel: dict[BusChannel, set[int]],
+) -> None:
+    """Collect CAN channels and frame IDs from ``CAN_DataFrame`` groups.
+
+    Through asammdf with the file's bus-logging map left unbuilt: asammdf
+    builds that map on open by reading every frame of every CAN group, which
+    python-can's MF4Reader lets it do, so a 5 GB log took half a minute to
+    pre-scan. Error and remote frame groups are left out: they carry no frame
+    ID of their own, as the TRC pre-scan has it. A frame without a bus
+    channel has nothing a database could be assigned to, as before.
+    """
+    import asammdf
+    import numpy as np
+
+    from core.readers.mdf_reader import MDFReader
+
+    mdf = asammdf.MDF(str(path), process_bus_logging=False)
+    try:
+        for group_idx, group in enumerate(mdf.groups):
+            if not MDFReader._is_raw_can_group(group):
+                continue
+            samples = _first_frame_records(mdf, group_idx, group, "CAN_DataFrame")
+            if samples is None:
+                continue
+            frame_ids = _frame_field(samples, "CAN_DataFrame", "ID")
+            buses = _frame_field(samples, "CAN_DataFrame", "BusChannel")
+            if frame_ids is None or buses is None:
+                continue
+            frame_ids = np.asarray(frame_ids, dtype=np.uint32) & 0x1FFFFFFF
+            buses = np.asarray(buses)
+            for bus_number in np.unique(buses):
+                key = (BusType.CAN, int(bus_number))
+                ids_per_channel.setdefault(key, set()).update(
+                    int(value) for value in np.unique(frame_ids[buses == bus_number])
+                )
+    finally:
+        try:
+            mdf.close()
+        except Exception:
+            pass
+
+
 def _prescan_lin_frames(
     path: str,
     ids_per_channel: dict[BusChannel, set[int]],
@@ -252,43 +347,17 @@ def _prescan_lin_frames(
         for group_idx, group in enumerate(mdf.groups):
             if not MDFReader._is_raw_lin_group(group):
                 continue
-            parent_idx = next(
-                (
-                    idx for idx, channel in enumerate(group.channels)
-                    if (getattr(channel, "name", "") or "") == "LIN_Frame"
-                ),
-                None,
-            )
-            if parent_idx is None:
+            samples = _first_frame_records(mdf, group_idx, group, "LIN_Frame")
+            if samples is None:
                 continue
-            # record_count bounds the read the same way _PRESCAN_LIMIT bounds
-            # the python-can loop, so a huge recording stays sub-second.
-            signal = mdf.get(
-                group=group_idx,
-                index=parent_idx,
-                raw=True,
-                record_count=_PRESCAN_LIMIT,
-            )
-            samples = np.asarray(signal.samples)
-            names = samples.dtype.names or ()
-
-            def field_named(suffix):
-                exact = f"LIN_Frame.{suffix}"
-                if exact in names:
-                    return samples[exact]
-                match = next(
-                    (n for n in names if n.endswith(f".{suffix}")), None
-                )
-                return samples[match] if match else None
-
-            frame_ids = field_named("ID")
+            frame_ids = _frame_field(samples, "LIN_Frame", "ID")
             if frame_ids is None:
                 continue
-            buses = field_named("BusChannel")
+            buses = _frame_field(samples, "LIN_Frame", "BusChannel")
             if buses is None:
                 buses = np.ones(len(frame_ids), dtype=np.uint8)
 
-            data_lengths = field_named("DataLength")
+            data_lengths = _frame_field(samples, "LIN_Frame", "DataLength")
             frame_ids = np.asarray(frame_ids, dtype=np.uint32) & 0x1FFFFFFF
             buses = np.asarray(buses)
             for bus_number in np.unique(buses):
@@ -317,27 +386,24 @@ def _prescan_can_messages(
     channels: set[int],
     ids_per_channel: dict[int, set[int]],
 ) -> None:
-    """Iterate raw CAN messages from *path* using python-can readers."""
+    """Iterate raw CAN messages from a BLF or ASC using python-can readers.
+
+    An MF4 is scanned by :func:`_prescan_can_frames` instead.
+    """
     import can
 
     if suffix == '.blf':
         reader = can.BLFReader(str(path))
-    elif suffix == '.asc':
-        reader = can.ASCReader(str(path))
     else:
-        reader = can.MF4Reader(str(path))
+        reader = can.ASCReader(str(path))
 
-    is_mdf = suffix in ('.mf4', '.mdf')
     count = 0
     with reader:
         for msg in reader:
             if not hasattr(msg, 'arbitration_id'):
                 continue
             raw_ch = getattr(msg, 'channel', None)
-            if is_mdf:
-                ch = int(raw_ch) if isinstance(raw_ch, (int, float)) else None
-            else:
-                ch = (int(raw_ch) + 1) if isinstance(raw_ch, (int, float)) else None
+            ch = (int(raw_ch) + 1) if isinstance(raw_ch, (int, float)) else None
             if ch is not None:
                 channels.add(ch)
                 ids_per_channel.setdefault(ch, set()).add(

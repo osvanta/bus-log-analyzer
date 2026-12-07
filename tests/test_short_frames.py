@@ -533,7 +533,7 @@ def test_a_lin_mf4_decodes_exactly_as_the_same_frames(qapp, tmp_path, lin_ldf, r
     expected, _store, report = _load(
         writers[reference](tmp_path / f'lin{reference}', frames), config=_lin_config(lin_ldf))
 
-    decoded, store, _report = _load(
+    decoded, store, mf4_report = _load(
         writers['.mf4'](tmp_path / 'lin.mf4', frames), config=_lin_config(lin_ldf))
 
     assert decoded == expected
@@ -541,7 +541,8 @@ def test_a_lin_mf4_decodes_exactly_as_the_same_frames(qapp, tmp_path, lin_ldf, r
     assert decoded['DoorCmd::LockState'] == [0.0, 1.0, 2.0]
     assert decoded['DoorCmd::WindowPos'] == [10.0, 11.0, 13.0, 14.0, 16.0, 17.0]
     assert len(decoded['DoorStatus::MirrorAngle']) == 9
-    warning = _short_frame_warning(store.load_warnings)
+    # Reported as the BLF path reports it: in the log, the same count.
+    warning = _short_frame_warning(mf4_report)
     assert '6 frame(s)' in warning and '(DoorCmd)' in warning
     assert '6 frame(s)' in _short_frame_warning(report)
 
@@ -594,20 +595,21 @@ def test_a_two_bus_lin_mf4_decodes_exactly_as_the_same_frames(
     config = _lin_config(*((alt_ldf_path, lin_ldf) if swapped else (lin_ldf, alt_ldf_path)))
     blf_store, report = _load(writers['.blf'](tmp_path / 'buses.blf', frames), config=config)[1:]
 
-    store = _load(writers['.mf4'](tmp_path / 'buses.mf4', frames), config=config)[1]
+    _decoded, store, mf4_report = _load(
+        writers['.mf4'](tmp_path / 'buses.mf4', frames), config=config)
 
     decoded = _with_channels(store)
     assert decoded == _with_channels(blf_store)
     if swapped:
         assert decoded['LIN1::Seat::SeatPos'] == [20.0, 40.0] * 2   # LIN 1's only
         assert 'LIN1::Seat::SeatHeat' not in decoded                # never whole
-        warning = _short_frame_warning(store.load_warnings)
+        warning = _short_frame_warning(mf4_report)
         assert '8 frame(s)' in warning and '(DoorCmd, Seat)' in warning
         assert '8 frame(s)' in _short_frame_warning(report)
     else:
         assert decoded['LIN1::DoorCmd::WindowPos'] == [10.0, 30.0] * 2
         assert decoded['LIN2::Latch::LatchState'] == [7.0, 9.0] * 2
-        assert not any('shorter than the message' in line for line in store.load_warnings)
+        assert not any('shorter than the message' in line for line in mf4_report)
 
 
 def test_a_lin_frame_id_on_one_bus_is_not_decoded_on_another(qapp, tmp_path, lin_ldf):
@@ -643,9 +645,9 @@ def test_a_lin_mf4_without_bus_channels_is_on_lin_1(qapp, tmp_path, lin_ldf, alt
     expected = _with_channels(
         _load(writers['.asc'](tmp_path / 'one.asc', frames), config=config)[1])
 
-    store = _load(writers['.mf4'](tmp_path / 'one.mf4', frames, bus_channel=False),
-                  config=config)[1]
+    _decoded, store, mf4_report = _load(
+        writers['.mf4'](tmp_path / 'one.mf4', frames, bus_channel=False), config=config)
 
     assert _with_channels(store) == expected
     assert expected['LIN1::DoorCmd::LockState'] == [0.0, 1.0, 2.0]
-    assert '6 frame(s)' in _short_frame_warning(store.load_warnings)
+    assert '6 frame(s)' in _short_frame_warning(mf4_report)
