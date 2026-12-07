@@ -3949,7 +3949,17 @@ class MainWindow(QMainWindow):
             return
         if data is None:
             return
+        if session_restore.offered(data):
+            self._log('Last session not offered again: it was offered at an earlier start.')
+            return
         answer = session_restore.ask_to_reopen(self, session_restore.summary(data))
+        # Answered either way, it is not offered again. Marked before it is
+        # reopened: a reopening that freezes and is killed never gets to
+        # keep the session anew, and would be offered at every start.
+        try:
+            session_restore.mark_offered(self._session_path, data)
+        except OSError as exc:
+            self._log(f'Last session is offered again at the next start: {exc}')
         if answer is not session_restore.OfferAnswer.REOPEN:
             return
         self._log(f'Reopening the last session: {self._session_path}')

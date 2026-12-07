@@ -12,8 +12,11 @@ On close, a session that holds something and differs from the configuration
 last saved or opened asks Save / Don't save / Cancel. Unless the answer is
 Cancel, the session is written to osvanta_last_session.json in the settings
 folder. While the user works it is rewritten once a minute when it has
-changed, so a crash loses at most a minute of it. Every start that finds the
-file offers to reopen it.
+changed, so a crash loses at most a minute of it. The first start that finds
+the file offers to reopen it, once: the answer, Reopen or Don't reopen, is
+recorded in the file, and a later start offers nothing until a session is kept
+anew. Without that, a session a start declines, or one whose reopening ends in
+a frozen and killed instance, would come back at every start.
 
 The file is a configuration as File ▸ Save configuration writes it, plus a
 'last_session' entry naming the file it was saved as, if any, so File ▸ Open
@@ -137,6 +140,23 @@ def write(path: Path, config: dict, saved_to: str | None) -> None:
     write_json(path, data)
 
 
+def offered(data: dict) -> bool:
+    """Whether the last session in *data* has been offered at a start
+    already. An answered offer is never shown twice."""
+    session = data.get(_SESSION_KEY)
+    return isinstance(session, dict) and session.get('offered') is True
+
+
+def mark_offered(path: Path, data: dict) -> None:
+    """Record in the file at *path*, which holds *data*, that its session was
+    offered and answered. The file stays, with everything else in it, until
+    a session is kept anew. Raises OSError."""
+    session = data.get(_SESSION_KEY)
+    marked = dict(data)
+    marked[_SESSION_KEY] = {**(session if isinstance(session, dict) else {}), 'offered': True}
+    write_json(path, marked)
+
+
 def saved_to(data: dict) -> str | None:
     """The file the last session in *data* was saved as; None when it was not
     saved."""
@@ -187,12 +207,13 @@ def ask_to_save(parent: QWidget | None) -> CloseAnswer:
 
 def ask_to_reopen(parent: QWidget | None, held: str) -> OfferAnswer:
     """Offer, at start, to reopen the last session, which holds *held*.
-    Closing the question counts as Not now."""
+    Closing the question counts as Don't reopen."""
     box = QMessageBox(QMessageBox.Icon.Question, 'Last session',
                       'Reopen the last session?', parent=parent)
-    box.setInformativeText(f'{held}\n\nThe measurement is read and decoded again.')
+    box.setInformativeText(f'{held}\n\nThe measurement is read and decoded again. '
+                           'It is offered only once.')
     reopen = box.addButton('Reopen', QMessageBox.ButtonRole.AcceptRole)
-    later = box.addButton('Not now', QMessageBox.ButtonRole.RejectRole)
+    later = box.addButton("Don't reopen", QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(reopen)
     box.setEscapeButton(later)
     box.exec()
