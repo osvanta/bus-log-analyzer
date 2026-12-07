@@ -379,10 +379,15 @@ class StackSectionArea(QWidget):
         # The sections meet at the lines: each runs from the line above it
         # (the first from right under the header, as the whole table's first
         # row does) to the line below it, so a line closes the one above and
-        # opens the one below, with no strip between the line and a row.
-        for index, (sid, _keys, top, height) in enumerate(layout):
+        # opens the one below, with no strip between the line and a row. The
+        # last runs to the bottom, as the whole table does: the plot's card
+        # is painted on through the time axis under the last stack, and a
+        # section ending at that stack's plot area left a strip of the
+        # table card's colour under it, the table's bottom edge above the
+        # plot's.
+        for index, (sid, _keys, _top, _height) in enumerate(layout):
             upper = 0 if index == 0 else max(0, lines[index - 1])
-            lower = min(lines[index] if index < len(lines) else top + height, bottom)
+            lower = min(lines[index], bottom) if index < len(lines) else bottom
             section = self._sections[sid]
             section.setGeometry(QRect(0, upper, width, max(0, lower - upper)))
             section.setVisible(lower > upper)
