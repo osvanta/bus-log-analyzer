@@ -17,7 +17,10 @@ header stays the one header: its column menu, widths and order apply to every
 section, and one scroll bar under the sections scrolls them all sideways.
 
 A thin line across the whole width marks where one stack meets the next, so
-each list reads as its stack's. A section with more signals than fit its
+each list reads as its stack's. The sections draw their own grid, with the
+same pen as those lines: every line the same colour and the same whole number
+of screen pixels thick at any display scaling, and a stack's last row closed
+by the stack's line rather than by a line of its own just above it. A section with more signals than fit its
 height scrolls on its own. Signals of a stack whose signals are all unchecked
 have no plot row; they are listed in a last section under the last stack,
 level with the time axis.
@@ -77,7 +80,11 @@ class StackSection(QTableView):
         self.verticalHeader().setDefaultSectionSize(table.verticalHeader().defaultSectionSize())
         self.verticalHeader().setMinimumSectionSize(table.verticalHeader().minimumSectionSize())
         self.horizontalHeader().setMinimumSectionSize(0)
-        self.setShowGrid(table.showGrid())
+        # The grid is drawn by _paint_grid, as the lines between the stacks
+        # are, not by Qt: Qt's grid line is one logical pixel, two or three
+        # screen pixels at 225 % depending on where it falls.
+        self._grid = table.showGrid()
+        self.setShowGrid(False)
         self.setWordWrap(table.wordWrap())
         self.setEditTriggers(table.editTriggers())
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -139,6 +146,45 @@ class StackSection(QTableView):
 
     def follow_scroll(self, value: int) -> None:
         self.horizontalScrollBar().setValue(value)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._grid:
+            self._paint_grid()
+
+    def _paint_grid(self) -> None:
+        """A line under each row and right of each column, where Qt draws
+        them, with the pen of the lines between the stacks. A last row that
+        ends less than half a row above the stack's line is closed by that
+        line: its column lines run down to it, and it draws no line of its
+        own, which would show as a second line just above."""
+        model = self.model()
+        rows = model.rowCount()
+        columns = [c for c in range(model.columnCount()) if not self.isColumnHidden(c)]
+        if not rows or not columns:
+            return
+        height = self.viewport().height()
+        last = rows - 1
+        rows_end = self.rowViewportPosition(last) + self.rowHeight(last)
+        closed = (self._area.closes_on_a_line(self)
+                  and 0 <= height - rows_end < self.rowHeight(last) / 2)
+        right = max(self.columnViewportPosition(c) + self.columnWidth(c) for c in columns) - 1
+        painter = QPainter(self.viewport())
+        painter.setPen(self._area.line_pen(painter))
+        for row in range(rows):
+            if row == last and closed:
+                break
+            y = self.rowViewportPosition(row) + self.rowHeight(row) - 1
+            if 0 <= y < height:
+                painter.drawLine(QPointF(0, y + 0.5), QPointF(right + 0.5, y + 0.5))
+        # Each line ends on the middle of the one it meets: the pen's square
+        # ends then reach that line's far edge and stop there, with no stub
+        # past the corner.
+        bottom = height if closed else min(height, rows_end - 0.5)
+        for column in columns:
+            x = self.columnViewportPosition(column) + self.columnWidth(column) - 1
+            painter.drawLine(QPointF(x + 0.5, 0), QPointF(x + 0.5, bottom))
+        painter.end()
 
     # ── Mouse: boxes as in the table ────────────────────────────────────
 
@@ -277,10 +323,7 @@ class _StackLines(QWidget):
         if not area._line_ys:
             return
         painter = QPainter(self)
-        pen = QPen(area._line_color)
-        pen.setCosmetic(True)       # its width in screen pixels
-        pen.setWidth(max(1, round(painter.device().devicePixelRatioF())))
-        painter.setPen(pen)
+        painter.setPen(area.line_pen(painter))
         for y in area._line_ys:
             painter.drawLine(QPointF(0, y + 0.5), QPointF(self.width(), y + 0.5))
         painter.end()
@@ -396,6 +439,8 @@ class StackSectionArea(QWidget):
             self._hidden.setGeometry(QRect(0, upper, width, max(0, bottom - upper)))
             self._hidden.setVisible(bottom > upper)
         self._line_ys = [y for y in lines if 0 <= y < bottom]
+        for section in self._all():
+            section.viewport().update()     # a last row may now close on a line
         self._lines.setGeometry(0, 0, width, max(0, bottom))
         self._lines.raise_()
         self._lines.update()
@@ -405,6 +450,20 @@ class StackSectionArea(QWidget):
     def set_line_color(self, color) -> None:
         self._line_color = QColor(color)
         self._lines.update()
+        for section in self._all():
+            section.viewport().update()
+
+    def line_pen(self, painter: QPainter) -> QPen:
+        """The pen of every line in the sections: the lines between the
+        stacks and each section's grid alike."""
+        pen = QPen(self._line_color)
+        pen.setCosmetic(True)       # its width in screen pixels
+        pen.setWidth(max(1, round(painter.device().devicePixelRatioF())))
+        return pen
+
+    def closes_on_a_line(self, section: StackSection) -> bool:
+        """Whether a line between the stacks runs right under *section*."""
+        return section.geometry().bottom() + 1 in self._line_ys
 
     def separators(self) -> list[QRect]:
         """Where the lines between the stacks are drawn."""

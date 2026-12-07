@@ -243,10 +243,9 @@ def test_the_lines_follow_light_and_dark_mode(stacks, qapp):
             image = area.grab().toImage()
             line = area.separators()[0]
             assert image.pixelColor(image.width() - 3, line.top()) == area._line_color
-            # Between the header's border and its text colour.
-            _bg, header_text, border = stacks._header_colors()
-            low, high = sorted((QColor(border).lightness(), QColor(header_text).lightness()))
-            assert low < area._line_color.lightness() < high
+            # The table's grid colour: one line, between the stacks and the rows.
+            _bg, _text, border = stacks._header_colors()
+            assert area._line_color == QColor(border)
             colours.append(area._line_color.name())
     finally:
         qapp.setPalette(saved)
@@ -307,6 +306,104 @@ def test_every_line_is_equally_thick_at_225_percent(qapp):
     ys, ratio, runs = json.loads(result.stdout.strip().splitlines()[-1])
     assert ys == [40, 81, 122, 163] and ratio == 2.25
     assert len(runs) == 4 and len(set(runs)) == 1, runs
+
+
+# The owner's photos at their scaling: the rows' own lines came out two or
+# three screen pixels thick and paler than the lines between stacks, and a
+# stack little taller than its one row showed the row's bottom line just
+# above the stack's line, a double line. Short stacks first, so that every
+# way a row's bottom meets a stack line is drawn, then roomy ones.
+_SCALED_GRID = r'''
+import json
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QSplitter
+app = QApplication([])
+from core.signal_store import SignalSeries
+from gui.plot_widget import PlotPanel
+panel = PlotPanel()
+panel.set_background_color('#ffffff')
+host = QSplitter(Qt.Orientation.Horizontal)
+host.addWidget(panel.table_panel)
+host.addWidget(panel)
+host.setSizes([420, 780])
+host.resize(1200, 700)
+host.show()
+t = np.linspace(0.0, 1.0, 20)
+for i in range(6):
+    panel.add_series(f'S{i}', SignalSeries(channel=1, message_name='M', message_id=1,
+                                           signal_name=f'S{i}', unit=f'u{i}', timestamps=t,
+                                           values=t, raw_values=[], has_labels=False))
+panel.set_multistack(True)
+for _ in range(8):
+    app.processEvents()
+area = panel.stack_sections()
+sections = list(area.sections().values())
+row = sections[0].rowHeight(0)
+stacks, top = [], 0
+for (sid, section), height in zip(area.sections().items(),
+                                  (row + 7, row + 3, row, row + 1, 120, 150)):
+    stacks.append((sid, section.keys(), top, height))
+    top += height + 6
+area.set_stacks(stacks, [])
+for _ in range(3):
+    app.processEvents()
+image = area.grab().toImage()
+ratio = image.devicePixelRatio()
+background = image.pixelColor(2, 2)
+
+
+def runs(pixels):
+    found, current = [], None
+    for at, colour in pixels:
+        if colour == background:
+            current = None
+        elif current is not None and current[1] == colour.name() and current[0] + current[2] == at:
+            current[2] += 1
+        else:
+            current = [at, colour.name(), 1]
+            found.append(current)
+    return found
+
+
+first = sections[0]
+x = int((first.columnViewportPosition(1) + first.columnWidth(1) // 2) * ratio)
+across = runs((y, image.pixelColor(x, y)) for y in range(image.height()))
+roomy = sections[4]
+y = int((roomy.geometry().top() + roomy.rowHeight(0) // 2) * ratio)
+right = int((roomy.columnViewportPosition(4) + roomy.columnWidth(4)) * ratio)
+down = runs((x, image.pixelColor(x, y)) for x in range(right + 4))
+print(json.dumps([ratio, row, area._line_color.name(), across, down]))
+'''
+
+
+def test_every_line_of_the_sections_is_alike_at_225_percent(qapp):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', QT_SCALE_FACTOR='2.25')
+    result = subprocess.run([sys.executable, '-c', _SCALED_GRID], env=env,
+                            cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr[-2000:]
+    ratio, row, colour, across, down = json.loads(result.stdout.strip().splitlines()[-1])
+    assert ratio == 2.25
+    thick = round(ratio)
+    # Down column 1, under no text: the rows' lines and the stacks' lines,
+    # each in the one colour and as thick as the others.
+    assert len(across) >= 7, across
+    assert {(c, n) for _y, c, n in across} == {(colour, thick)}, across
+    # Never two lines close together: a short stack's row closes on its
+    # stack's line.
+    gaps = [b[0] - a[0] for a, b in zip(across, across[1:])]
+    assert min(gaps) >= row * ratio / 2, (gaps, across)
+    # Across a row: the column lines, alike too (the boxes' and the text's
+    # pixels are other colours).
+    lines = [run for run in down if run[1] == colour]
+    assert len(lines) >= 4, down
+    assert {n for _x, _c, n in lines} == {thick}, down
 
 
 def test_twelve_stacks_each_get_their_section_and_lines(panel, host, qapp):
