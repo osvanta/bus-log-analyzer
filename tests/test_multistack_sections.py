@@ -92,7 +92,8 @@ def _plot_area(panel, row):
 def _assert_level(panel):
     """Each section covers its stack's plot area and no other: the first
     from right under the header, each next one from the line above it, each
-    to the line below it (the last to its plot area's bottom)."""
+    to the line below it (the last to the bottom of the table, as the plot
+    area runs on through the time axis under the last stack)."""
     area = panel.stack_sections()
     sections = list(area.sections().values())
     lines = [line.top() for line in area.separators()]
@@ -101,7 +102,7 @@ def _assert_level(panel):
         top, height = _plot_area(panel, row)
         geometry = section.geometry()
         upper = 0 if row == 0 else lines[row - 1]
-        lower = lines[row] if row < len(lines) else top + height
+        lower = lines[row] if row < len(lines) else area.height()
         assert (geometry.top(), geometry.top() + geometry.height()) == (upper, lower), \
             (row, geometry, upper, lower)
         assert geometry.top() <= max(0, top) and geometry.bottom() >= top + height - 1
@@ -182,6 +183,21 @@ def _assert_lines_in_the_gaps(panel):
         assert line.left() == 0 and line.width() == area.width()     # across the whole width
         assert line.height() == 1
     return lines
+
+
+def test_the_last_section_runs_to_the_bottom_of_the_table(stacks, qapp):
+    # The last stack's plot area ends above the time axis, but the plot's
+    # card is painted down to its bottom edge; a section ending at the plot
+    # area left a strip of the card's colour under it, the table's bottom
+    # edge above the plot's.
+    area = stacks.stack_sections()
+    last = list(area.sections().values())[-1]
+    top, height = _plot_area(stacks, len(stacks._stacked_plots) - 1)
+    assert area.height() > top + height + 10                  # room for the axis
+    assert last.geometry().bottom() == area.height() - 1
+    image = area.grab().toImage()
+    x, y = image.width() // 2, image.height() - 3
+    assert image.pixelColor(x, y) == last.grab().toImage().pixelColor(x, 3)
 
 
 def test_a_thin_line_across_the_table_where_one_stack_meets_the_next(stacks, host, qapp):
