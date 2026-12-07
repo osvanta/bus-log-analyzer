@@ -8,9 +8,10 @@
 The last session: closing with a configuration that differs from the one last
 saved or opened asks Save / Don't save / Cancel; unless the answer is Cancel
 the session is kept in osvanta_last_session.json, rewritten once a minute
-while it changes, and every start offers to reopen it. Nothing is asked or
-kept while a load or calculation runs, under the release test, or with
-OSVANTA_SESSION_RESTORE=0.
+while it changes, and the next start offers to reopen it, once: answered
+either way, it is not offered again until a session is kept anew. Nothing is
+asked or kept while a load or calculation runs, under the release test, or
+with OSVANTA_SESSION_RESTORE=0.
 """
 from __future__ import annotations
 
@@ -121,6 +122,35 @@ def test_written_and_read_back_with_where_it_was_saved(tmp_path):
     assert 'last_session' not in config
 
 
+def test_an_offered_session_is_marked_in_the_file_until_it_is_kept_anew(tmp_path):
+    path = tmp_path / session_restore.FILE_NAME
+    config = {'measurement_path': 'C:/logs/run.mf4', 'signals': [{'key': 'a'}]}
+    session_restore.write(path, config, 'C:/configs/run.json')
+    data = session_restore.read(path)
+    assert not session_restore.offered(data)
+
+    session_restore.mark_offered(path, data)
+    marked = session_restore.read(path)
+
+    assert session_restore.offered(marked)
+    # Everything else in it stays: it is still the session, and its save.
+    assert marked['signals'] == [{'key': 'a'}]
+    assert session_restore.saved_to(marked) == 'C:/configs/run.json'
+    assert session_restore.summary(marked) == session_restore.summary(data)
+    # A session kept anew is offered anew.
+    session_restore.write(path, config, None)
+    assert not session_restore.offered(session_restore.read(path))
+
+
+@pytest.mark.parametrize('data', [{}, {'last_session': None}, {'last_session': {'offered': 1}}])
+def test_a_session_without_the_mark_is_not_offered_yet(tmp_path, data):
+    assert not session_restore.offered(data)
+    # Marked whatever its entry held before.
+    path = tmp_path / session_restore.FILE_NAME
+    session_restore.mark_offered(path, {'measurement_path': 'a.csv', **data})
+    assert session_restore.offered(session_restore.read(path))
+
+
 def test_no_file_is_no_session(tmp_path):
     assert session_restore.read(tmp_path / session_restore.FILE_NAME) is None
 
@@ -221,7 +251,7 @@ def test_each_close_button_gives_its_answer(qapp, monkeypatch, button, answer):
 
 @pytest.mark.parametrize('button, answer', [
     ('Reopen', OfferAnswer.REOPEN),
-    ('Not now', OfferAnswer.LATER),
+    ("Don't reopen", OfferAnswer.LATER),
     (None, OfferAnswer.LATER),
 ])
 def test_each_offer_button_gives_its_answer(qapp, monkeypatch, button, answer):
@@ -239,6 +269,7 @@ def test_each_offer_button_gives_its_answer(qapp, monkeypatch, button, answer):
 
     assert session_restore.ask_to_reopen(None, 'Measurement: run.mf4') is answer
     assert shown[0].startswith('Measurement: run.mf4')
+    assert 'offered only once' in shown[0]
 
 
 # ── In the main window ───────────────────────────────────────────────────
@@ -540,20 +571,88 @@ def test_a_reopened_session_that_was_saved_is_that_file_again(
     asked.assert_not_called()
 
 
-def test_not_now_keeps_the_last_session_for_the_next_start(
+def _not_offered_again(window, qapp, offered) -> None:
+    """*window*, just shown, finds a session already offered: it offers
+    nothing and says so."""
+    _wait_for(lambda: 'Last session not offered again' in window.log_box.toPlainText(), qapp)
+    offered.assert_not_called()
+    assert 'Last session not offered again' in window.log_box.toPlainText()
+
+
+def test_dont_reopen_marks_the_session_and_the_next_start_offers_nothing(
         qapp, tmp_path, session, asked, offered, boxes, windows):
     offered.return_value = OfferAnswer.LATER
     _kept_session(session, _csv(tmp_path / 'run.csv'), [_key(1)])
-    before = session.read_bytes()
+    before = session_restore.read(session)
 
     window = windows(show=True)
     _wait_for(lambda: offered.called, qapp)
 
     assert window.store is None
-    # An empty window's refresh must not replace the session it declined.
+    marked = session_restore.read(session)
+    assert session_restore.offered(marked)
+    assert marked['signals'] == before['signals']
+    # An empty window's refresh and close leave the declined session whole,
+    # mark and all, for File ▸ Open configuration.
     window._refresh_last_session()
     assert window.close()
+    assert session_restore.read(session) == marked
+    offered.reset_mock()
+    again = windows(show=True)
+    _not_offered_again(again, qapp, offered)
+    assert again.store is None
+
+
+def test_reopen_marks_the_session_and_the_reopened_session_is_kept_anew(
+        qapp, tmp_path, session, asked, offered, boxes, windows):
+    _kept_session(session, _csv(tmp_path / 'run.csv'), [_key(1), _key(2)])
+
+    window = windows(show=True)
+    _wait_for(lambda: offered.called and window._thread is None, qapp)
+    _wait_until_idle(window, qapp)
+
+    # Marked for the start that answered: killed from here, the session is
+    # not offered again at every start.
+    assert session_restore.offered(session_restore.read(session))
+    assert window.plot_panel.plotted_keys() == [_key(1), _key(2)]
+    # The minute's refresh keeps the reopened session anew: offered again.
+    window._refresh_last_session()
+    kept = session_restore.read(session)
+    assert not session_restore.offered(kept)
+    assert [signal['key'] for signal in kept['signals']] == [_key(1), _key(2)]
+
+
+def test_a_session_already_offered_is_not_offered_again(
+        qapp, tmp_path, session, offered, windows):
+    _kept_session(session, _csv(tmp_path / 'run.csv'), [_key(1)])
+    session_restore.mark_offered(session, session_restore.read(session))
+    before = session.read_bytes()
+
+    window = windows(show=True)
+    _not_offered_again(window, qapp, offered)
+
+    assert window.isVisible()
+    assert window.store is None
     assert session.read_bytes() == before
+
+
+def test_a_mark_that_cannot_be_written_is_logged_and_the_offer_repeats(
+        qapp, tmp_path, session, offered, boxes, windows, monkeypatch):
+    offered.return_value = OfferAnswer.LATER
+    _kept_session(session, _csv(tmp_path / 'run.csv'), [_key(1)])
+    before = session.read_bytes()
+    monkeypatch.setattr(session_restore, 'mark_offered',
+                        Mock(side_effect=OSError('read-only folder')))
+
+    window = windows(show=True)
+    _wait_for(lambda: 'offered again at the next start' in window.log_box.toPlainText(), qapp)
+
+    offered.assert_called_once()
+    assert 'read-only folder' in window.log_box.toPlainText()
+    assert session.read_bytes() == before
+    again = windows(show=True)
+    _wait_for(lambda: offered.call_count == 2, qapp)
+    assert offered.call_count == 2
 
 
 def test_without_a_last_session_a_start_offers_nothing(qapp, session, offered, windows):
@@ -590,7 +689,7 @@ def test_a_file_opened_before_the_offer_is_not_overridden(
 def test_a_last_session_whose_measurement_is_gone_warns_and_stays_whole(
         qapp, tmp_path, session, asked, offered, boxes, windows):
     _kept_session(session, tmp_path / 'gone.csv', [_key(1), _key(2)])
-    before = session.read_bytes()
+    before = session_restore.read(session)
 
     window = windows(show=True)
     _wait_for(lambda: boxes['warning'].called, qapp)
@@ -601,7 +700,14 @@ def test_a_last_session_whose_measurement_is_gone_warns_and_stays_whole(
     window._refresh_last_session()
     assert window.close()
     asked.assert_not_called()
-    assert session.read_bytes() == before
+    kept = session_restore.read(session)
+    assert kept['signals'] == before['signals']
+    assert kept['measurement_path'] == before['measurement_path']
+    # But it was offered and answered: the next start does not ask again
+    # about a measurement that is gone.
+    assert session_restore.offered(kept)
+    offered.reset_mock()
+    _not_offered_again(windows(show=True), qapp, offered)
 
 
 def test_the_refresh_writes_only_a_changed_session(
