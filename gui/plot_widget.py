@@ -6700,9 +6700,9 @@ class PlotPanel(QWidget):
         bg = self._background_color
         header_bg, header_text, header_border = self._applied_header_colors = self._header_colors()
         tag_hint = _mix(QColor(header_bg), QColor(header_text), _TAG_HINT_SHADE).name()
-        # MultiStack: the line across the table where one stack meets the next.
-        self._stack_sections.set_line_color(
-            _mix(QColor(header_border), QColor(header_text), 0.5))
+        # MultiStack: the line across the table where one stack meets the
+        # next, and the sections' grid, in the table's grid colour: one line.
+        self._stack_sections.set_line_color(QColor(header_border))
         # No frame, and no line above or left of the header: the table sits
         # flush in the panel's top-left corner, and the header row, the window
         # colour across the panel's width, joins the window around it as the
