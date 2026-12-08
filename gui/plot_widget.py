@@ -887,21 +887,43 @@ _HEX_TIP = ('Cursor 1 value as the raw value on the bus, in hexadecimal: '
 #: The columns the table header's menu shows and hides: name → (columns,
 #: shown by default). Cursor columns also need their cursors on (Hex
 #: Cursor 1's), and Axis multi-axis mode; ☑ and Signal are always shown.
-#: By default only the cursor values, their difference and the unit.
+#: By default the cursor values, their difference and the unit, and the axis
+#: columns: in multi-axis mode they are how the user sees which axis is a
+#: signal's and gives a signal an axis of its own, so they show there without
+#: being asked for, and in no other mode.
 OPTIONAL_COLUMNS = {
     'Cursor 1': ((2,), True),
     HEX_COLUMN: ((_HEX_COL,), False),
     'Cursor 2': ((3,), True),
     DELTA_COLUMN: ((_DELTA_COL,), True),
     'Unit': ((4,), True),
-    'Axis': ((5, 6), False),
+    'Axis': ((5, 6), True),
     **{name: ((_STAT_FIRST + i,), False) for i, name in enumerate(STAT_COLUMNS)},
 }
 #: Saved column choices carry this number under COLUMN_CHOICES_VERSION_KEY.
 #: Choices saved without it were made when every column could start on, so
-#: they are dropped once and the defaults above shown instead.
-COLUMN_CHOICES_VERSION = 2
+#: they are dropped once and the defaults above shown instead. Under 2 the
+#: axis columns started off: an Axis saved as off then was nobody's choice,
+#: so it takes its default again and the other choices are kept
+#: (saved_column_choices).
+COLUMN_CHOICES_VERSION = 3
 COLUMN_CHOICES_VERSION_KEY = 'defaults_version'
+
+
+def saved_column_choices(saved) -> dict:
+    """The column choices to apply from what the settings hold: *saved* as
+    it is when of this version, without an Axis that was off when of the
+    version in which Axis started off, and nothing when older or damaged."""
+    if not isinstance(saved, dict):
+        return {}
+    version = saved.get(COLUMN_CHOICES_VERSION_KEY)
+    if version == COLUMN_CHOICES_VERSION:
+        return dict(saved)
+    if version == 2:
+        return {name: shown for name, shown in saved.items() if name != 'Axis' or shown}
+    return {}
+
+
 #: Statistics wait for the view or a cursor to stop moving this long.
 _STATS_DEBOUNCE_MS = 120
 
@@ -4404,7 +4426,8 @@ class PlotPanel(QWidget):
                  {name: True for name in OPTIONAL_COLUMNS}),
                 ('None', 'Hide every column but the signal names.',
                  {name: False for name in OPTIONAL_COLUMNS}),
-                ('Defaults', 'Cursor 1, Cursor 2, Δ C2−C1 and Unit only.',
+                ('Defaults', 'Cursor 1, Cursor 2, Δ C2−C1 and Unit, and in Multi-Axis '
+                             'mode the axis columns.',
                  {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()})):
             act = QAction(text, menu)
             act.setToolTip(tip)

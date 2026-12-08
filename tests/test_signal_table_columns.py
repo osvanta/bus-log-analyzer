@@ -114,9 +114,11 @@ def test_the_menu_lists_every_optional_column_in_order(panel):
         'Min', 'Max', 'Mean', 'Std dev', 'RMS', 'Samples']
 
 
-def test_by_default_only_the_cursors_their_difference_and_the_unit(panel):
+def test_by_default_the_cursors_their_difference_the_unit_and_the_axis(panel):
+    # Each of them still waits for what it shows: a cursor's column for its
+    # cursor, the axis columns for Multi-Axis.
     checked = {a.text() for a in panel._table_header_menu().actions() if a.isChecked()}
-    assert checked == {'Cursor 1', 'Cursor 2', 'Δ C2−C1', 'Unit'}
+    assert checked == {'Cursor 1', 'Cursor 2', 'Δ C2−C1', 'Unit', 'Axis'}
     assert {name for name, shown in panel.column_choices().items() if shown} == checked
 
 
@@ -142,14 +144,42 @@ def test_a_cursor_column_turned_off_stays_off_with_its_cursor_on(panel):
     assert panel.table.isColumnHidden(2)
 
 
-def test_axis_columns_follow_multi_axis_and_the_choice(panel):
-    assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)
+def _axis_columns_shown(panel):
+    hidden = {panel.table.isColumnHidden(5), panel.table.isColumnHidden(6)}
+    assert len(hidden) == 1                     # the colour and the box go together
+    return hidden == {False}
+
+
+def test_axis_columns_show_in_multi_axis_without_being_asked_for(panel):
+    # In Multi-Axis they are how the user sees which axis is a signal's and
+    # gives a signal an axis of its own.
+    assert not _axis_columns_shown(panel)
     panel.set_multi_axis(True)
-    assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)   # off by default
-    _action(panel, 'Axis').trigger()
-    assert not panel.table.isColumnHidden(5) and not panel.table.isColumnHidden(6)
+    assert _axis_columns_shown(panel)
     panel.set_multi_axis(False)
-    assert panel.table.isColumnHidden(5) and panel.table.isColumnHidden(6)
+    assert not _axis_columns_shown(panel)
+
+
+def test_axis_columns_follow_multi_axis_and_the_choice(panel):
+    panel.set_multi_axis(True)
+    _action(panel, 'Axis').trigger()
+    assert not _axis_columns_shown(panel)       # turned off by the user
+    panel.set_multi_axis(False)
+    panel.set_multi_axis(True)
+    assert not _axis_columns_shown(panel)       # and it stays off
+    _action(panel, 'Axis').trigger()
+    assert _axis_columns_shown(panel)
+    panel.set_multi_axis(False)
+    assert not _axis_columns_shown(panel)
+
+
+@pytest.mark.parametrize('layout', ['normal', 'stacked', 'multistack'])
+def test_no_other_layout_shows_the_axis_columns(panel, layout):
+    if layout == 'stacked':
+        panel.set_stacked(True)
+    elif layout == 'multistack':
+        panel.set_multistack(True)
+    assert _action(panel, 'Axis').isChecked() and not _axis_columns_shown(panel)
 
 
 def test_unknown_names_are_ignored(panel):
@@ -223,6 +253,40 @@ def test_choices_saved_before_the_new_defaults_are_dropped_once(window_in, tmp_p
     assert saved[COLUMN_CHOICES_VERSION_KEY] == COLUMN_CHOICES_VERSION and saved['Min']
     second = window_in()
     assert second.plot_panel.column_choices() == {**defaults, 'Min': True}
+
+
+def test_choices_saved_while_axis_started_off_get_the_axis_columns_back(window_in, tmp_path):
+    """Saved by the release in which Axis started off: nobody had asked for
+    it off, so it takes its default again and every other choice is kept. An
+    Axis turned off since is a choice, and is kept."""
+    import json
+    from gui.plot_widget import COLUMN_CHOICES_VERSION, COLUMN_CHOICES_VERSION_KEY, OPTIONAL_COLUMNS
+    settings = tmp_path / 'osvanta_user_settings.json'
+    saved = {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()}
+    saved.update({'Axis': False, 'Min': True, 'Unit': False, COLUMN_CHOICES_VERSION_KEY: 2})
+    settings.write_text(json.dumps({'signal_table_columns': saved}), encoding='utf-8')
+    first = window_in()
+    choices = first.plot_panel.column_choices()
+    assert (choices['Axis'], choices['Min'], choices['Unit']) == (True, True, False)
+    first.plot_panel.set_multi_axis(True)
+    assert _axis_columns_shown(first.plot_panel)
+    first.plot_panel.set_column_shown('Axis', False)
+    kept = json.loads(settings.read_text(encoding='utf-8'))['signal_table_columns']
+    assert kept[COLUMN_CHOICES_VERSION_KEY] == COLUMN_CHOICES_VERSION > 2 and kept['Axis'] is False
+    second = window_in()
+    choices = second.plot_panel.column_choices()
+    assert (choices['Axis'], choices['Min'], choices['Unit']) == (False, True, False)
+
+
+def test_an_axis_turned_on_in_that_release_stays_on(window_in, tmp_path):
+    import json
+    from gui.plot_widget import COLUMN_CHOICES_VERSION_KEY, OPTIONAL_COLUMNS
+    saved = {name: shown for name, (_c, shown) in OPTIONAL_COLUMNS.items()}
+    saved.update({'Axis': True, 'Max': True, COLUMN_CHOICES_VERSION_KEY: 2})
+    (tmp_path / 'osvanta_user_settings.json').write_text(
+        json.dumps({'signal_table_columns': saved}), encoding='utf-8')
+    choices = window_in().plot_panel.column_choices()
+    assert choices['Axis'] and choices['Max']
 
 
 # ── One right-click, several columns ─────────────────────────────────────
