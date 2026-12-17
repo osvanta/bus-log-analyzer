@@ -273,11 +273,15 @@ def _laid_out(dialog) -> bool:
     """The header row's shown widgets, left to right, each at least its
     least width, none over another, the last inside the header: as laid out,
     not only as the layout's sums say."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QWidget
     from gui.raw_frame_dialog import _least_width
     row = dialog._header_row
-    shown = (row.itemAt(index).widget() for index in range(row.count()))
+    shown = sorted((w for w in dialog.header.findChildren(
+        QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+        if row.indexOf(w) >= 0), key=row.indexOf)
     right = -1
-    for widget in (w for w in shown if w is not None and not w.isHidden()):
+    for widget in (w for w in shown if not w.isHidden()):
         if widget.x() <= right or widget.width() < _least_width(widget):
             return False
         right = widget.geometry().right()
@@ -343,6 +347,24 @@ def test_the_name_in_the_row_counts(trace, qapp):
     trace.name_label.show()
     qapp.processEvents()
     assert trace.header.minimumWidth() > least
+
+
+def test_measuring_the_row_leaves_no_layout_item_with_python(trace, qapp):
+    """PySide keeps the object of a layout item it was asked for while the
+    row lives, and Qt frees the item when its widget leaves the row: the
+    next Qt object at that address came back as a QWidgetItem (a new
+    table's model, failing a Trace test once in some twenty runs)."""
+    import shiboken6
+    from PySide6.QtWidgets import QWidget
+
+    extra = QWidget()
+    trace._header_row.addWidget(extra)
+    qapp.processEvents()
+    assert trace.header_extras() == [extra]
+    for width in (900, 520, 900):               # every fold measures the row
+        _width(trace, qapp, width)
+    # What PySide holds for the row: its parent, and no item of it.
+    assert 'QWidgetItem' not in shiboken6.dump(trace._header_row)
 
 
 def test_what_another_puts_in_the_row_counts_and_is_never_folded(trace, qapp):

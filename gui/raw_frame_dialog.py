@@ -1342,11 +1342,18 @@ class RawFrameDialog(QDialog):
     def header_extras(self) -> list[QWidget]:
         """The widgets others put in the header row, shown: the panel's
         maximise, undock and close. They never fold."""
+        # Asked of the header's children, not of the row's items: PySide keeps
+        # an object for every layout item it is asked for as long as the row
+        # lives, and Qt frees the item when its widget leaves the row. The
+        # next Qt object at that address was then handed to Python as that
+        # item (a new table's model, once in some twenty test runs).
         row = self._header_row
-        found = (row.itemAt(index).widget() for index in range(row.count()))
-        return [widget for widget in found
-                if widget is not None and not widget.isHidden()
-                and not any(widget is own for own in self._own_header)]
+        found = self.header.findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+        return sorted((widget for widget in found
+                       if row.indexOf(widget) >= 0 and not widget.isHidden()
+                       and not any(widget is own for own in self._own_header)),
+                      key=row.indexOf)
 
     def search_room(self) -> tuple[int, int]:
         """The search box's least width, and the useful width it keeps until
