@@ -568,13 +568,21 @@ def test_a_result_reaching_a_closing_window_is_closed_not_shown(qapp, own_temp):
         timestamp=0.0, channel=1, arb_id=0x100, dlc=8, direction=0,
         is_extended=False, is_fd=False, data=bytes(8), frame_name="", decoded=False,
     )
-    assert list(own_temp.iterdir()), "the store's files are where they are counted"
+    # The files are asked themselves as well as the folder: only Windows keeps
+    # the name of an open temporary file, so elsewhere the folder is empty from
+    # the start and cannot tell a closed store from an open one.
+    payload = store.raw_frame_store._payload
+    files = [payload.short_file, payload.long_file]
+    assert not any(file.closed for file in files)
+    if sys.platform == "win32":
+        assert list(own_temp.iterdir()), "the store's files are where they are counted"
 
     window = MainWindow("Osvanta Bus Log Analyzer", "test")
     window._closing = True
     window._on_worker_finished(store)
 
     assert window.store is None
+    assert all(file.closed for file in files)
     assert sorted(path.name for path in own_temp.iterdir()) == []
 
 
