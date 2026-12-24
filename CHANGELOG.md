@@ -4,6 +4,16 @@
 > repository moved to `github.com/osvanta/bus-log-analyzer`. Releases up to and
 > including v00.00.60 were published as **CAN Scope / CANScope**; the entries below
 > use the names in force at the time of each release.
+## [v00.02.05] — 2026-12-24: faster MF4 bus logs, a close that stops a load, and signal table fixes
+
+- **Faster:** an MF4 bus log of raw CAN or LIN frames loads the way a BLF does: on a 5 GB log the channel scan takes about a second instead of most of a minute, and the load about two and a half minutes instead of four and a half, with the same results.
+- **Fixed:** a multi-gigabyte MF4 bus log no longer takes hours at full CPU to load.
+- **Fixed:** closing the window while a measurement loads stops the load; it no longer runs on behind a closed window.
+- **Fixed:** the last session is offered once at start, not at every start until another session replaces it.
+- **Fixed:** in Multi-Axis the signal table shows the axis colour and the Axis tick box again without being asked for.
+- **Fixed:** in MultiStack the signal table's lines are drawn alike at any display scaling, and its last section runs to the table's bottom edge.
+- **Fixed:** a rare error in the CAN Trace window's header.
+
 ## [v00.02.04] — 2026-12-05: panels beside the plot, GPS track, a new CAN Trace, Linux, and safer handling of damaged files
 
 - **Added:** views in panels beside the plot: Table, CAN Trace, XY plot, histogram, residency map and GPS track, each docked where it fits, maximised or in a window of its own, with its buttons in its own header.
