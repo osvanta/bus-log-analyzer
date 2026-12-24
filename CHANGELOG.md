@@ -6,7 +6,7 @@
 > use the names in force at the time of each release.
 ## [v00.02.05] — 2026-12-24: faster MF4 bus logs, a close that stops a load, and signal table fixes
 
-- **Faster:** an MF4 bus log of raw CAN or LIN frames loads the way a BLF does: on a 5 GB log the channel scan takes about a second instead of most of a minute, and the load about two and a half minutes instead of four and a half, with the same results.
+- **Faster:** an MF4 bus log of raw CAN or LIN frames loads the way a BLF does: on a 5 GB log the channel scan takes about a second instead of most of a minute, and the load about three minutes instead of four and a half, with the same results.
 - **Fixed:** a multi-gigabyte MF4 bus log no longer takes hours at full CPU to load.
 - **Fixed:** closing the window while a measurement loads stops the load; it no longer runs on behind a closed window.
 - **Fixed:** the last session is offered once at start, not at every start until another session replaces it.
