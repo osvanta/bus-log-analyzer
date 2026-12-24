@@ -81,6 +81,7 @@ from gui.edge_tab import EdgeTab
 from gui.help_menu import HelpMenu
 from gui.user_settings import read_setting, write_json, write_setting
 from core.signal_store import SignalStore
+from gui.hover_hint import add_hover_hint
 from gui.overflow_row import OverflowButtonRow
 from gui.plot_icons import icon_button, plot_icon
 from gui.plot_toolbar import (
@@ -924,6 +925,9 @@ class MainWindow(QMainWindow):
         self.addAction(self.help_menu.guide_action)
         self.addAction(self.help_menu.shortcuts_action)
         self._add_menu_button(toolbar, self.help_menu)
+        # Each button of the row shows that the mouse is on it.
+        for button in toolbar.findChildren(QToolButton):
+            add_hover_hint(button)
         # Shown once the user has answered the survey request "Remind me later".
         self.survey_link = survey_prompt.SurveyLink()
         self.survey_link.hide()

@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.hover_hint import add_hover_hint
+
 
 class OverflowButtonRow(QWidget):
     """Buttons laid out left to right; those past the right edge move into a menu.
@@ -54,11 +56,13 @@ class OverflowButtonRow(QWidget):
         self.more_button.setMenu(self.more_menu)
         self.more_button.hide()
         self._layout.addWidget(self.more_button)
+        add_hover_hint(self.more_button)
 
     def add_button(self, button: QAbstractButton) -> None:
         # Before the closing stretch and the menu button.
         self._layout.insertWidget(self._layout.count() - 2, button)
         self._buttons.append(button)
+        add_hover_hint(button)
         # Square, and as tall as the buttons it stands in for.
         side = max(self.more_button.minimumHeight(), button.sizeHint().height())
         self.more_button.setMinimumSize(side, side)
@@ -73,6 +77,7 @@ class OverflowButtonRow(QWidget):
         it never moves into the menu, which opens left of it."""
         self._layout.addWidget(button)
         self._end_buttons.append(button)
+        add_hover_hint(button)
 
     def overflowed_buttons(self) -> list[QAbstractButton]:
         """The buttons currently in the menu, in row order."""
