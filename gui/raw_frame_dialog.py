@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from core import trace_query
 from core.bus_types import BusType, channel_label
+from core.can_errors import PLAIN_NAME
 from core.raw_frame_store import (FLAG_DECODED, FLAG_ERROR, FLAG_REMOTE, FrameSearch,
                                   RawFrameStore)
 from core.trace_differences import previous_frames, window_differences
@@ -235,7 +236,9 @@ class _WindowRows:
             # What the logger recorded of it: most record no ID, no length
             # and, in an ASC file, no direction.
             texts[_ID] = f'{rec.arbitration_id:X}' if rec.arbitration_id else ''
-            texts[_NAME] = 'Error frame'
+            # Named after the error it reports, where the log records that
+            # (core.can_errors).
+            texts[_NAME] = rec.frame_name or PLAIN_NAME
             if rec.direction == 'Unknown':
                 texts[_DIR] = ''
             if not rec.dlc:

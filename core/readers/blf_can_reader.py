@@ -100,6 +100,13 @@ class BLFCANReader:
         return service.bus_status if service is not None else []
 
     @property
+    def error_kinds(self):
+        """Which error each error frame of the last iter_raw_batches() pass
+        reports (core.can_errors.ErrorKinds), or None before a pass."""
+        service = getattr(self, '_service', None)
+        return service.error_kinds if service is not None else None
+
+    @property
     def load_warnings(self) -> list[str]:
         """Why the last iter_raw_batches() pass ended before the end of the
         log, if it did; the load worker shows these to the user."""

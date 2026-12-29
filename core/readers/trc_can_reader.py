@@ -41,6 +41,7 @@ from typing import Callable, Iterator, NamedTuple
 from can.util import dlc2len
 
 from core.blf_reader import controller_state
+from core.can_errors import UNKNOWN, ErrorKinds, from_peak
 from core.dbc_decoder import DBCDecoder
 from core.models import DecodedSignalSample, RawFrame
 from core.raw_frame_store import (
@@ -300,14 +301,18 @@ def _v1_parser(version: str) -> Callable[[bytes], tuple | None]:
             return _warning(offset, channel,
                             int.from_bytes(_hex_bytes(rest), 'big'))
         if kind == b'Error' or (not has_type and rest[:1] == [b'ERROR']):
-            # direction (0 sending, 1 receiving), bit position, RX and TX
-            # error counters.
+            # The ID column is the type of error; then direction (0 sending,
+            # 1 receiving), bit position, RX and TX error counters.
             data = _hex_bytes(rest[1:] if rest[:1] == [b'ERROR'] else rest)
             if len(data) < 4:
                 return None
             direction = 1 if data[0] == 0 else 0
+            try:
+                error_kind = from_peak(int(id_token, 16))
+            except ValueError:
+                error_kind = UNKNOWN
             return (_FRAME, offset, channel, 0, False, 0, direction, FLAG_ERROR,
-                    b'', False, {'tec': data[3], 'rec': data[2]})
+                    b'', False, {'tec': data[3], 'rec': data[2], 'kind': error_kind})
         if has_type and kind not in (b'Rx', b'Tx'):
             return None
         direction = _direction(kind) if has_type else 2
@@ -396,7 +401,8 @@ def _v2_parser(columns: tuple[str, ...]) -> Callable[[bytes], tuple | None]:
             direction = next((_direction(word) for word in words[t_at + 1:]
                               if word in (b'Rx', b'Tx')), 1 if data[1] == 0 else 0)
             return (_FRAME, offset, channel, 0, False, 0, direction, FLAG_ERROR,
-                    b'', False, {'tec': data[4], 'rec': data[3]})
+                    b'', False, {'tec': data[4], 'rec': data[3],
+                                 'kind': from_peak(data[0])})
 
         if kind == b'EV':
             # The text starts right after the bus, or after the type.
@@ -448,6 +454,9 @@ class TRCCANReader:
             raise TRCReadError(f"TRC file not found: {self._path}")
         self.header = read_trc_header(self._path)
         self.bus_status: list[BusStatus] = []
+        # Which error each error frame of the last iter_raw_batches() pass
+        # reports (core.can_errors).
+        self.error_kinds = ErrorKinds()
         self.events: list[TRCEvent] = []
         self.load_warnings: list[str] = []
         database = f" / {decoder.dbc_path.name}" if decoder is not None else ""
@@ -532,6 +541,7 @@ class TRCCANReader:
         """
         self.bus_status = []
         self.events = []
+        self.error_kinds = ErrorKinds()
         start = self.header.start_epoch or 0.0
 
         timestamps: list[float] = []
@@ -558,10 +568,13 @@ class TRCCANReader:
             (_, offset, channel, arb_id, extended, length, direction,
              frame_flags, payload, _esi, counters) = record
             if counters is not None:
-                values = dict(counters, state=controller_state(counters['tec'],
-                                                               counters['rec']))
+                # An error frame: its counters are a controller status, its
+                # kind goes beside the frames.
+                tec, rec = counters['tec'], counters['rec']
+                values = {'tec': tec, 'rec': rec, 'state': controller_state(tec, rec)}
                 self.bus_status.append(
                     BusStatus(start + offset / 1000.0, channel, 'controller', values))
+                self.error_kinds.add(offset / 1000.0, counters['kind'])
             if first_offset is None:
                 first_offset = offset
                 base_ts = start + offset / 1000.0

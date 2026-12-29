@@ -13,6 +13,7 @@ import re
 
 import can
 
+from core.can_errors import ErrorKinds, from_asc_line
 from core.models import RawFrame
 from core.dbc_decoder import DBCDecoder
 from core.raw_frame_store import (
@@ -43,9 +44,9 @@ def _controller_state(text: bytes) -> str | None:
 def _parse_bus_line(line: bytes):
     """An ASC line that is not a frame but says something about the bus.
 
-    Returns ``('error', timestamp, channel, direction, is_fd)`` for an error
-    frame, a BusStatus for a ``Statistic:`` or controller status line, or
-    None for anything else.
+    Returns ``('error', timestamp, channel, direction, is_fd, kind)`` for an
+    error frame (*kind* as in core.can_errors), a BusStatus for a
+    ``Statistic:`` or controller status line, or None for anything else.
     """
     tokens = line.split()
     try:
@@ -58,7 +59,11 @@ def _parse_bus_line(line: bytes):
             channel = int(tokens[2] if is_fd else tokens[1])
             lowered = [token.lower() for token in tokens]
             direction = 0 if b'rx' in lowered else 1 if b'tx' in lowered else 2
-            return 'error', timestamp, channel, direction, is_fd
+            kind, coded_direction = from_asc_line(tokens)
+            if direction == 2:
+                # A classic line has no Rx/Tx column: its code says it.
+                direction = coded_direction
+            return 'error', timestamp, channel, direction, is_fd, kind
         if b'Statistic:' in tokens:
             channel = int(tokens[1])
             fields = tokens[tokens.index(b'Statistic:') + 1:]
@@ -211,6 +216,8 @@ class ASCCANReader:
         # What the logger recorded about the bus, from the last
         # iter_raw_batches() pass (absolute times).
         self.bus_status: list[BusStatus] = []
+        # Which error each error frame of that pass reports (core.can_errors).
+        self.error_kinds = ErrorKinds()
         self.source_description = (
             f"ASC + DBC  ({self._path.name} / {self._decoder.dbc_path.name})"
         )
@@ -317,6 +324,7 @@ class ASCCANReader:
         if not self._path.exists():
             raise ASCReadError(f"ASC file not found: {self._path}")
         self.bus_status: list[BusStatus] = []
+        self.error_kinds = ErrorKinds()
 
         timestamps: list[float] = []
         channels = bytearray()
@@ -348,7 +356,7 @@ class ASCCANReader:
                             continue
                         if parsed is None:
                             continue
-                        _, timestamp, channel, direction_value, is_fd = parsed
+                        _, timestamp, channel, direction_value, is_fd, error_kind = parsed
                         arb_id, data_len, payload, extended = 0, 0, b'', False
                         extra_flags = FLAG_ERROR
                         special = True
@@ -494,6 +502,8 @@ class ASCCANReader:
                         base_ts = timestamp
                     slot = len(timestamps)
                     timestamps.append(timestamp - base_ts)
+                    if extra_flags & FLAG_ERROR:
+                        self.error_kinds.add(timestamp, error_kind)
                     channels.append(channel if 0 <= channel < 255 else 255)
                     arb_ids.append(arb_id & 0xFFFF_FFFF)
                     dlcs.append(data_len)

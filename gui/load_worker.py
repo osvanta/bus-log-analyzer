@@ -502,6 +502,27 @@ class LoadWorker(QObject):
 
     # ── CAN-raw path: packed read + bulk vectorised decode (preferred) ───
 
+    def _name_error_frames(self, rfs, reader) -> None:
+        """Name the CAN Trace's error frames after the error each reports,
+        from what the reader kept beside the frames (core.can_errors). The
+        load never fails over it: without names a row reads "Error frame"."""
+        error_kinds = getattr(reader, 'error_kinds', None)
+        if error_kinds is None or not len(error_kinds):
+            return
+        try:
+            named = rfs.name_error_frames(error_kinds)
+        except Exception as exc:
+            self.progress.emit(
+                f"WARNING: the kind of the error frames is not shown ({exc})"
+            )
+            return
+        if named is None:
+            self.progress.emit(
+                "WARNING: the kind of the error frames is not shown: the "
+                f"reader's {len(error_kinds):,} error frame(s) do not match "
+                "the CAN Trace's."
+            )
+
     def _run_can_raw_vectorized(self, reader, store: SignalStore) -> None:
         """
         Bulk loader for BLF/ASC streams.
@@ -684,6 +705,7 @@ class LoadWorker(QObject):
                 record._replace(time_s=record.time_s - (base_ts or 0.0))
                 for record in statuses
             ]
+        self._name_error_frames(rfs, reader)
         read_elapsed = time.perf_counter() - read_started
         self.progress.emit(
             f"Bulk frame-array read/store complete: {index:,} frames in {read_elapsed:.1f} s"
@@ -1474,6 +1496,7 @@ class LoadWorker(QObject):
             for start in range(0, trace_frames, _GROUP_CHUNK_ROWS):
                 self._check_cancel()
                 timestamps_np[start:start + _GROUP_CHUNK_ROWS] -= base_ts
+            self._name_error_frames(trace_store, reader)
 
             # Mark raw rows decoded and attach their message names in one
             # vectorised lookup. This keeps row expansion/search identical to

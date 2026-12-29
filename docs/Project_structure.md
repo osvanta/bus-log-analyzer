@@ -11,6 +11,7 @@ bus-log-analyzer/
 │   ├── vectorized_decoder.py     # NumPy DBC decode, sparse multiplex filtering, short frames decode only what fits, cantools fallback
 │   ├── blf_reader.py             # BLF decompression into packed column batches; CAN + LIN objects
 │   ├── blf_bulk_reader.py        # BLF read into packed frame columns with NumPy and threads instead of a Python loop
+│   ├── can_errors.py             # Which error a CAN error frame reports: the kinds, their Trace text, and the codes of BLF, ASC, MF4 and TRC read into them
 │   ├── export.py                 # CSV export
 │   ├── mf4_writer.py             # Decoded signals → MF4 (asammdf); marks each group's bus channel so the file reopens with the same keys; plot markers become MF4 marker events
 │   ├── converter.py              # Tools ▸ Convert files: join / cut / keep signals / resample; MF4·MDF via asammdf, BLF·ASC frames via python-can, TRC via its reader
@@ -312,6 +313,17 @@ empty measurement with no error and nothing to point at.
    TRC (`ER`/`Error` lines, `RR`/`RTR` frames, the `FB`/`BI` types),
    MF4 bus logging (`CAN_ErrorFrame`, `CAN_RemoteFrame`, `CAN_DataFrame.BRS`)
    and raw CAN CSV (`BRS`, `RTR` columns).
+   Which error an error frame reports does not fit the stored row (its flag
+   byte is full), so it travels beside the frames: a reader adds one
+   `(time, kind)` entry per error frame to its `error_kinds`
+   (`core.can_errors.ErrorKinds`), in the order it yields them, and
+   `RawFrameStore.name_error_frames()` writes the kind as the row's name once
+   the store is sorted and sealed ("Error frame: stuff error"). Entries and
+   error rows are matched one to one, in the reader's order or in time order;
+   if their count or their times do not agree, no row is named and the load
+   log says so, since a wrong kind is worse than none. The error row's
+   direction is the node's (receiving or sending) where the code says it,
+   else unknown. `tests/test_error_frame_kinds.py`.
 6. What a logger records about the bus rather than a frame becomes a
    `BusStatus` record on `RawFrameStore.bus_status`, on the frames' time base:
    BLF driver statistics, driver errors (TEC/REC) and overload frames; ASC

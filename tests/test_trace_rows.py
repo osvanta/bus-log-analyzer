@@ -265,7 +265,9 @@ def test_error_and_remote_frames_read_as_what_they_are(qapp, special_stores, fmt
                 remote.append(item)
         assert len(errors) == len(remote) == 2
         for item in errors:
-            assert item.text(_NAME) == 'Error frame'
+            # Alone, or followed by the kind of error where the log records
+            # it: tests/test_error_frame_kinds.py.
+            assert item.text(_NAME).split(':')[0] == 'Error frame'
             assert item.text(_ID) == '' and item.text(_DLC) == ''
             assert item.text(_DIR) in ('', 'Rx', 'Tx')
             assert item.childIndicatorPolicy() != _OPENS
