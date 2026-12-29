@@ -16,6 +16,7 @@ from typing import Iterable, Iterator
 import can
 from can.io import blf as _blf
 
+from core.can_errors import NO_DIRECTION, UNKNOWN, ErrorKinds, from_vector
 from core.raw_frame_store import (
     FLAG_BRS, FLAG_ERROR, FLAG_EXTENDED, FLAG_FD, FLAG_LIN, FLAG_REMOTE, BusStatus,
 )
@@ -76,7 +77,12 @@ _LIN_EVENT_TYPES = frozenset(
 _CAN_ERROR = 2
 _CAN_ERROR_STRUCT = struct.Struct("<H")
 _CAN_FD_ERROR_64 = 104
-_CAN_FD_ERROR_64_STRUCT = struct.Struct("<B11xL")
+# channel, ecc, flags, errorCodeExt, id
+_CAN_FD_ERROR_64_STRUCT = struct.Struct("<B2xBHH4xL")
+#
+# Which error it was is in ``flags`` (which code is valid), ``ecc`` and
+# ``flagsExt`` / ``errorCodeExt``: see core.can_errors. It does not fit in a
+# frame row, so each reader also keeps an ErrorKinds beside its frames.
 
 # Bus status, kept as BusStatus records:
 #   CAN_OVERLOAD (3)            channel(H) reserved(H) reserved(L)
@@ -149,6 +155,7 @@ class _PackedBLFReader(can.BLFReader):
         super().__init__(*args, **kwargs)
         self.lin_event_objects = 0
         self.bus_status: list[BusStatus] = []
+        self.error_kinds = ErrorKinds()
 
     def _parse_data(self, data: bytes):
         unpack_base = _blf.OBJ_HEADER_BASE_STRUCT.unpack_from
@@ -208,8 +215,10 @@ class _PackedBLFReader(can.BLFReader):
             elif obj_type == _blf.CAN_ERROR_EXT:
                 members = unpack_error(data, pos)
                 channel, dlc, can_id, payload = members[0], members[5], members[7], members[9]
+                kind, direction = from_vector(members[2], members[3], members[8])
+                self.error_kinds.add(timestamp, kind)
                 yield (
-                    timestamp, channel, can_id & 0x1FFF_FFFF, dlc, 0,
+                    timestamp, channel, can_id & 0x1FFF_FFFF, dlc, direction,
                     bool(can_id & _blf.CAN_MSG_EXT), False, FLAG_ERROR, payload[:dlc],
                 )
             elif obj_type == _blf.CAN_FD_MESSAGE:
@@ -282,12 +291,17 @@ class _PackedBLFReader(can.BLFReader):
             elif obj_type == _CAN_ERROR:
                 if next_pos - pos >= _CAN_ERROR_STRUCT.size:
                     (channel,) = _CAN_ERROR_STRUCT.unpack_from(data, pos)
-                    yield (timestamp, channel, 0, 0, 0, False, False, FLAG_ERROR, b"")
+                    self.error_kinds.add(timestamp, UNKNOWN)
+                    yield (timestamp, channel, 0, 0, NO_DIRECTION, False, False,
+                           FLAG_ERROR, b"")
             elif obj_type == _CAN_FD_ERROR_64:
                 if next_pos - pos >= _CAN_FD_ERROR_64_STRUCT.size:
-                    channel, can_id = _CAN_FD_ERROR_64_STRUCT.unpack_from(data, pos)
+                    channel, ecc, error_flags, code_ext, can_id = (
+                        _CAN_FD_ERROR_64_STRUCT.unpack_from(data, pos))
+                    kind, direction = from_vector(error_flags, ecc, code_ext)
+                    self.error_kinds.add(timestamp, kind)
                     yield (
-                        timestamp, channel, can_id & 0x1FFF_FFFF, 0, 0,
+                        timestamp, channel, can_id & 0x1FFF_FFFF, 0, direction,
                         bool(can_id & _blf.CAN_MSG_EXT), True, FLAG_ERROR, b"",
                     )
             elif obj_type in _BUS_STATUS_TYPES:
@@ -315,6 +329,9 @@ class BLFReaderService:
         # What the logger recorded about the bus (BusStatus, absolute times),
         # from the same pass.
         self.bus_status: list[BusStatus] = []
+        # Which error each error frame of that pass reports, in the order the
+        # pass yielded them (core.can_errors).
+        self.error_kinds = ErrorKinds()
         # Why that pass ended before the end of the log, if it did.
         self.load_warnings: list[str] = []
 
@@ -420,10 +437,15 @@ class BLFReaderService:
         reader = BulkBLFReader(self.path)
         base_ts: float | None = None
         pending: _Frames | None = None
+        error_kinds = self.error_kinds = ErrorKinds()
         try:
             for frames in reader.iter_frames():
                 if base_ts is None:
                     base_ts = float(frames.timestamps[0])
+                errors = (frames.flags & FLAG_ERROR) != 0
+                if errors.any():
+                    error_kinds.extend(frames.timestamps[errors],
+                                       frames.error_kinds[errors])
                 offset = 0
                 if pending is not None:
                     # Top up the last block's remainder; copies < batch_size rows.
@@ -509,6 +531,7 @@ class BLFReaderService:
 
                 self.lin_event_objects = reader.lin_event_objects
                 self.bus_status = reader.bus_status
+                self.error_kinds = reader.error_kinds
 
             if timestamps:
                 yield (

@@ -55,6 +55,7 @@ from core.blf_reader import (
     _LIN2_CHANNEL, _LIN2_DATA, _LIN2_DIR, _LIN2_DLC, _LIN2_ID, _LIN2_MIN_BODY,
     _LIN_EVENT_TYPES, _LIN_MESSAGE, _LIN_MESSAGE2, parse_bus_status,
 )
+from core.can_errors import NO_DIRECTION, vector_kinds
 from core.raw_frame_store import (
     FLAG_BRS, FLAG_ERROR, FLAG_EXTENDED, FLAG_FD, FLAG_LIN, FLAG_REMOTE, BusStatus,
 )
@@ -96,9 +97,9 @@ _CAN_BODY = np.dtype({
     "itemsize": _blf.CAN_MSG_STRUCT.size,
 })
 _ERROR_BODY = np.dtype({
-    "names": ["channel", "dlc", "can_id"],
-    "formats": ["<u2", "u1", "<u4"],
-    "offsets": [0, 10, 16],
+    "names": ["channel", "error_flags", "ecc", "dlc", "can_id", "flags_ext"],
+    "formats": ["<u2", "<u4", "u1", "u1", "<u4", "<u2"],
+    "offsets": [0, 4, 8, 10, 16, 20],
     "itemsize": _blf.CAN_ERROR_EXT_STRUCT.size,
 })
 _FD_BODY = np.dtype({
@@ -128,9 +129,9 @@ _ERROR2_BODY = np.dtype({
     "itemsize": 2,
 })
 _FD_ERROR_BODY = np.dtype({
-    "names": ["channel", "can_id"],
-    "formats": ["u1", "<u4"],
-    "offsets": [0, 12],
+    "names": ["channel", "ecc", "error_flags", "code_ext", "can_id"],
+    "formats": ["u1", "u1", "<u2", "<u2", "<u4"],
+    "offsets": [0, 3, 4, 6, 12],
     "itemsize": 16,
 })
 _LIN1_BODY = np.dtype({
@@ -218,6 +219,9 @@ class _Frames:
     directions: np.ndarray
     flags: np.ndarray
     payload: np.ndarray          # (n, 64) uint8, zero past each frame's data
+    # Which error an error frame reports (core.can_errors); 0 on every other
+    # row. Not a RawFrameStore column: the reader service collects it.
+    error_kinds: np.ndarray
 
     def __len__(self) -> int:
         return len(self.timestamps)
@@ -226,7 +230,7 @@ class _Frames:
         return _Frames(
             self.timestamps[rows], self.channels[rows], self.arb_ids[rows],
             self.dlcs[rows], self.directions[rows], self.flags[rows],
-            self.payload[rows],
+            self.payload[rows], self.error_kinds[rows],
         )
 
     @staticmethod
@@ -236,7 +240,7 @@ class _Frames:
         return _Frames(*(
             np.concatenate([getattr(part, name) for part in parts])
             for name in ("timestamps", "channels", "arb_ids", "dlcs",
-                         "directions", "flags", "payload")
+                         "directions", "flags", "payload", "error_kinds")
         ))
 
 
@@ -312,6 +316,7 @@ def _scan(data: bytes, start_timestamp: float) -> _Scan:
     payload_length = np.empty(total, dtype=np.int64)
     columns = (channels, arb_ids, dlcs, directions, flags,
                payload_start, payload_length)
+    error_kinds = np.zeros(total, dtype=np.uint8)
 
     def place(rows, *values) -> None:
         if len(rows) == total:
@@ -363,16 +368,22 @@ def _scan(data: bytes, start_timestamp: float) -> _Scan:
             fields = _gather(data, _ERROR_BODY, offsets)
             can_id = fields["can_id"]
             dlc = fields["dlc"]
-            place(rows, fields["channel"], can_id & 0x1FFF_FFFF, dlc, 0,
+            kinds, error_directions = vector_kinds(
+                fields["error_flags"], fields["ecc"], fields["flags_ext"])
+            error_kinds[rows] = kinds
+            place(rows, fields["channel"], can_id & 0x1FFF_FFFF, dlc, error_directions,
                   can_flags(can_id) | np.uint8(FLAG_ERROR), offsets + _ERROR_PAYLOAD,
                   np.minimum(dlc, 8))
         elif code == _ERROR2:
             fields = _gather(data, _ERROR2_BODY, offsets)
-            place(rows, fields["channel"], 0, 0, 0, FLAG_ERROR, offsets, 0)
+            place(rows, fields["channel"], 0, 0, NO_DIRECTION, FLAG_ERROR, offsets, 0)
         elif code == _FD_ERROR:
             fields = _gather(data, _FD_ERROR_BODY, offsets)
             can_id = fields["can_id"]
-            place(rows, fields["channel"], can_id & 0x1FFF_FFFF, 0, 0,
+            kinds, error_directions = vector_kinds(
+                fields["error_flags"], fields["ecc"], fields["code_ext"])
+            error_kinds[rows] = kinds
+            place(rows, fields["channel"], can_id & 0x1FFF_FFFF, 0, error_directions,
                   can_flags(can_id) | np.uint8(FLAG_FD | FLAG_ERROR), offsets, 0)
         elif code == _FD:
             fields = _gather(data, _FD_BODY, offsets)
@@ -429,7 +440,7 @@ def _scan(data: bytes, start_timestamp: float) -> _Scan:
     frames = _Frames(
         timestamps,
         np.minimum(channels, 255).astype(np.uint8),
-        arb_ids, dlcs, directions, flags, payload,
+        arb_ids, dlcs, directions, flags, payload, error_kinds,
     )
     return _Scan(data, limit, starts, ends, sizes, complete, frame_rows,
                  kind == _EVENT, frames, status)

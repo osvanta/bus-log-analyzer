@@ -106,6 +106,12 @@ _COLUMN_TYPECODES = (
 _MERGE_BLOCK_ROWS = 1 << 20
 _MAX_MERGE_RUNS = 4096
 
+#: How far the time between two error frames may differ between the rows and
+#: the reader's entries for them to count as the same frames (see
+#: name_error_frames): well under the shortest error frame, well over the
+#: rounding of a timestamp near 2e9 s.
+_ERROR_TIME_TOLERANCE_S = 2e-6
+
 _FILE_PREFIX = 'osvanta_'
 _FILE_SUFFIX = '.rawdata'
 
@@ -906,6 +912,61 @@ class RawFrameStore:
             self._payload.map()
         except Exception:
             pass    # payload_mapped stays False; the decode falls back
+
+    def _name_id(self, name: str) -> int:
+        """The name table index of *name*, added if new; 0 once the table
+        is full."""
+        nid = self._name_to_id.get(name)
+        if nid is None:
+            nid = len(self.name_table)
+            if nid > 65535:
+                return 0
+            self.name_table.append(name)
+            self._name_to_id[name] = nid
+        return nid
+
+    def name_error_frames(self, error_kinds) -> int | None:
+        """Name every error frame after the error it reports.
+
+        *error_kinds* (core.can_errors.ErrorKinds) holds one entry per error
+        frame the reader yielded, in the order it yielded them. Call after
+        :meth:`sort_by_time` and :meth:`seal`. The entries are matched to the
+        error rows one to one: in the reader's order, or in time order if the
+        rows were sorted (the sort is stable, so equal timestamps keep the
+        reader's order on both sides).
+
+        Returns how many rows were named: 0 without entries. Returns None,
+        and names nothing, when the entries do not fit the rows (another
+        count, or other spacing in time): a wrong kind is worse than none.
+        """
+        import numpy as np
+        from core.can_errors import frame_name
+
+        if error_kinds is None or not len(error_kinds):
+            return 0
+        kinds = np.frombuffer(error_kinds.kinds, dtype=np.uint8)
+        flags = np.frombuffer(self.flags, dtype=np.uint8)
+        rows = np.flatnonzero(flags & np.uint8(FLAG_ERROR))
+        if len(rows) != len(kinds):
+            return None
+        times = np.frombuffer(error_kinds.times, dtype=np.float64)
+        row_times = np.frombuffer(self.timestamps, dtype=np.float64)[rows]
+        for order in (None, np.argsort(times, kind='stable')):
+            entry_times = times if order is None else times[order]
+            shift = row_times - entry_times
+            # The two sides differ by the load's time base alone.
+            if float(np.ptp(shift)) <= _ERROR_TIME_TOLERANCE_S:
+                break
+        else:
+            return None
+        if order is not None:
+            kinds = kinds[order]
+        name_of_kind = np.zeros(256, dtype=np.uint16)
+        for kind in np.unique(kinds).tolist():
+            name_of_kind[kind] = self._name_id(frame_name(kind))
+        name_ids = np.asarray(memoryview(self.name_ids))
+        name_ids[rows] = name_of_kind[kinds]
+        return len(rows)
 
     def __len__(self) -> int:
         written = 0 if self._file_columns is None else self._file_columns['timestamps'].count

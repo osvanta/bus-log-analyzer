@@ -45,6 +45,7 @@ from core.dbc_decoder import (
     multi_sender_messages,
     source_address_message_name,
 )
+from core.can_errors import ErrorKinds, mdf_kinds
 from core.raw_frame_store import FLAG_BRS, FLAG_ERROR, FLAG_LIN, FLAG_REMOTE
 from core.readers.mdf_reader import MDFReader, MDFSampleSource, _channel_failure_text
 from core.readers.mdf_recovery import (
@@ -434,6 +435,12 @@ class MDFCANReader:
             "Fast path: asammdf native one-pass bus extraction.",
         ] + decoder_messages
 
+    def _new_error_kinds(self) -> ErrorKinds:
+        """A fresh ``error_kinds`` for a pass over the frames: which error
+        each error frame of that pass reports (core.can_errors)."""
+        self.error_kinds = ErrorKinds()
+        return self.error_kinds
+
     def _record_channel_error(
         self,
         group_name: str,
@@ -550,7 +557,8 @@ class MDFCANReader:
             if base_ts is None:
                 return
             columns = itertools.chain(
-                self._raw_frame_columns(source, self._record_channel_error),
+                self._raw_frame_columns(source, self._record_channel_error,
+                                        self._new_error_kinds()),
                 self._raw_lin_frame_columns(source, self._record_channel_error),
             )
             for chunk in columns:
@@ -1046,7 +1054,8 @@ class MDFCANReader:
                 process_bus_logging=False,
             )
             total = self._emit_raw_frame_arrays(
-                raw_source, checked, self._record_channel_error
+                raw_source, checked, self._record_channel_error,
+                self._new_error_kinds(),
             )
             total += self._emit_raw_lin_frame_arrays(
                 raw_source, checked, self._record_channel_error
@@ -1060,26 +1069,30 @@ class MDFCANReader:
                     pass
 
     @staticmethod
-    def _emit_raw_frame_arrays(source, callback, channel_error=None) -> int:
+    def _emit_raw_frame_arrays(source, callback, channel_error=None,
+                               error_kinds=None) -> int:
         """Hand each chunk of the CAN frame groups to *callback*.
 
         The columns of :meth:`_raw_frame_columns`; returns the frames handed.
         """
         total = 0
-        for columns in MDFCANReader._raw_frame_columns(source, channel_error):
+        for columns in MDFCANReader._raw_frame_columns(source, channel_error,
+                                                       error_kinds):
             callback(*columns)
             total += len(columns[0])
         return total
 
     @staticmethod
-    def _raw_frame_columns(source, channel_error=None):
+    def _raw_frame_columns(source, channel_error=None, error_kinds=None):
         """Yield each MDF ``CAN_DataFrame`` group a chunk of records at a time.
 
         As ``(timestamps, channels, arb_ids, dlcs, directions, flags,
         data_rows)`` NumPy columns, the payload rows as the file holds them.
         ``CAN_ErrorFrame`` and ``CAN_RemoteFrame`` groups (ASAM MDF bus
         logging) are read the same way, their frames flagged FLAG_ERROR and
-        FLAG_REMOTE; neither carries data, and either may lack the ID.
+        FLAG_REMOTE; neither carries data, and either may lack the ID. Which
+        error an error frame reports (``ErrorType``) is added to
+        *error_kinds* (core.can_errors.ErrorKinds), if one is given.
         """
         for group_idx, group in enumerate(source.groups):
             parent_idx = root = None
@@ -1146,6 +1159,14 @@ class MDFCANReader:
                     brs = field("BRS", required=False)
                     if brs is not None:
                         flags |= (np.asarray(brs, dtype=np.uint8) & np.uint8(1)) * np.uint8(FLAG_BRS)
+
+                    if error_kinds is not None and kind_flag == FLAG_ERROR:
+                        error_types = field("ErrorType", required=False)
+                        error_kinds.extend(
+                            timestamps,
+                            mdf_kinds(error_types) if error_types is not None
+                            else np.zeros(count, dtype=np.uint8),
+                        )
 
                     yield (
                         timestamps,
